@@ -69,6 +69,9 @@ if ! mv -- "$bundle" "$output"; then
   exit 1
 fi
 archive="$PWD/交付/Wenjian-Rust-0.1-macOS-$(uname -m).zip"
-ditto -c -k --norsrc --keepParent "$output" "$staging/$(basename "$archive")"
+# Keep the ZIP entry name readable in extractors that assume legacy filename encoding.
+ditto "$output" "$staging/Wenjian.app"
+codesign --verify --deep --strict "$staging/Wenjian.app"
+ditto -c -k --norsrc --keepParent "$staging/Wenjian.app" "$staging/$(basename "$archive")"
 mv -f -- "$staging/$(basename "$archive")" "$archive"
 printf '%s\n' "$output" "$archive"
