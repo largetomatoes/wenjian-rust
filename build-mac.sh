@@ -11,8 +11,10 @@ export MACOSX_DEPLOYMENT_TARGET=13.0
 export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}--remap-path-prefix=$PWD=/src/wenjian"
 build_output="${CARGO_TARGET_DIR:-$PWD/target}/release"
 ocr_bundle="$PWD/target/ocr-mac/bundle"
-ocr_version="tesseract-5.5.1_leptonica-1.86.0_tessdata-fast-4.1.0_$(uname -m)"
-if [[ ! -f "$ocr_bundle/version" || "$(<"$ocr_bundle/version")" != "$ocr_version" ]]; then
+ocr_version="tesseract-5.5.1_leptonica-1.86.0_tessdata-fast-4.1.0_$(uname -m)_portable-paths"
+if [[ ! -f "$ocr_bundle/version" || "$(<"$ocr_bundle/version")" != "$ocr_version" ||
+      ! -s "$ocr_bundle/licenses/Tesseract-and-tessdata-Apache-2.0.txt" ||
+      ! -s "$ocr_bundle/licenses/Leptonica-BSD-2-Clause.txt" ]]; then
   if (( ${@[(Ie)--offline]} )); then
     printf '%s\n' '请先运行 /bin/zsh ./prepare-ocr-mac.sh，准备中英文离线识别资料。' >&2
     exit 1

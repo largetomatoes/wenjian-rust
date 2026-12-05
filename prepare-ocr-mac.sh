@@ -5,7 +5,7 @@ cd -- "${0:A:h}"
 ocr_dir="$PWD/target/ocr-mac"
 sources="${WENJIAN_OCR_DOWNLOAD_DIR:-$ocr_dir/downloads}"
 cmake_bin="${WENJIAN_CMAKE:-cmake}"
-version="tesseract-5.5.1_leptonica-1.86.0_tessdata-fast-4.1.0_$(uname -m)"
+version="tesseract-5.5.1_leptonica-1.86.0_tessdata-fast-4.1.0_$(uname -m)_portable-paths"
 mkdir -p "$sources" "$ocr_dir"
 
 fetch() {
@@ -31,7 +31,9 @@ prefix="$work/install"
 mkdir -p "$work" "$prefix"
 tar -xf "$sources/leptonica.tar.gz" -C "$work"
 tar -xf "$sources/tesseract.tar.gz" -C "$work"
-common=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DBUILD_SHARED_LIBS=OFF
+source_map="-ffile-prefix-map=\"$work\"=/src/wenjian/ocr"
+common=("-DCMAKE_C_FLAGS:STRING=$source_map" "-DCMAKE_CXX_FLAGS:STRING=$source_map"
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DBUILD_SHARED_LIBS=OFF
         -DCMAKE_INSTALL_LIBDIR=lib "-DCMAKE_INSTALL_PREFIX=$prefix"
         "-DCMAKE_OSX_ARCHITECTURES=$(uname -m)" -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
 "$cmake_bin" -S "$work/leptonica-1.86.0" -B "$work/leptonica" "${common[@]}" \
@@ -47,7 +49,7 @@ common=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DBUILD_SH
 staging="$(mktemp -d "$ocr_dir/.stage.XXXXXX")"
 trap 'rm -rf -- "$staging"' EXIT
 mkdir "$staging/models" "$staging/licenses"
-clang++ -dynamiclib -mmacosx-version-min=13.0 -install_name '@rpath/libwenjian-ocr.dylib' \
+clang++ -dynamiclib "-ffile-prefix-map=$work=/src/wenjian/ocr" -mmacosx-version-min=13.0 -install_name '@rpath/libwenjian-ocr.dylib' \
   -Wl,-force_load,"$work/tesseract/libtesseract.a" "$prefix/lib/libleptonica.a" \
   -o "$staging/libwenjian-ocr.dylib"
 install -m 644 "$sources/chi_sim.traineddata" "$sources/eng.traineddata" "$staging/models"
