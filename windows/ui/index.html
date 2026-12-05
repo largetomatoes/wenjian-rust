@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>问间</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="bar">
+  <button id="home" class="logo" aria-label="问间首页"><span></span>问间</button>
+  <nav aria-label="工作区">
+    <button data-view="questions">问题图</button>
+    <button data-view="library">书库</button>
+    <button data-view="cards">卡片集</button>
+    <button data-view="articles">文稿</button>
+  </nav>
+  <button id="settings">设置</button>
+</header>
+<main id="workspace"></main>
+<div id="notice" role="status" hidden></div>
+<dialog id="modal"></dialog>
+<input id="file" type="file" accept=".epub,.pdf" hidden>
+</body>
+</html>

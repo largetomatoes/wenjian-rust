@@ -1,0 +1,23 @@
+问间笔记 — 源码公开笔记软件
+Copyright (C) 2026 西林sirens
+
+原版本地址：https://github.com/largetomatoes/wenjian-software
+联系邮箱：liyibo2432023353@outlook.com
+
+对由权利人有权许可并明确附带本许可提供的项目材料，适用：
+《问间源码公开与商业发行许可 v1.0》，全文见 LICENSE。
+SPDX-License-Identifier: LicenseRef-Wenjian-Source-Available-Commercial-Distribution-1.0
+
+个人学习、研究、学术创作，以及公司或组织内部使用、部署和修改允许免费进行；
+使用者可以发表或出售其独立创作成果。私人及组织内部修改不必公开。
+免费对外发行须提供对应完整源码、构建说明和修改记录，沿用同一许可。
+转售软件、收费托管、嵌入收费产品、付费解锁或软件内广告变现，须先取得书面授权。
+商业授权不自动允许闭源、移除署名或使用原版图标。
+
+作者署名及衍生身份说明见 ADDITIONAL_TERMS.md，品牌政策见 TRADEMARK.md，
+贡献安排见 CONTRIBUTING.md，源码构建及发行说明见 BUILDING.md。
+在适用法律允许范围内，本软件按现状提供，不作担保；责任限制详见 LICENSE。
+
+已有第三方材料保留各自版权与许可证，不因本声明转移给西林sirens。
+依赖注意事项见 THIRD_PARTY_NOTICES.md；既有 GPL 权利不被追溯取消，
+历史声明见 licenses/legacy/gpl-2026-10-15/README.md。

@@ -1,0 +1,72 @@
+#!/bin/zsh
+set -euo pipefail
+cd -- "${0:A:h}"
+
+# Reuse the existing workspace cache when available. A standalone checkout can
+# use Cargo's normal cache and run without --offline the first time.
+if [[ -z "${CARGO_HOME:-}" && -d "$PWD/../问间Rust试验/tools/cargo/registry" ]]; then
+  export CARGO_HOME="$PWD/../问间Rust试验/tools/cargo"
+fi
+export MACOSX_DEPLOYMENT_TARGET=13.0
+export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}--remap-path-prefix=$PWD=/src/wenjian"
+build_output="${CARGO_TARGET_DIR:-$PWD/target}/release"
+ocr_bundle="$PWD/target/ocr-mac/bundle"
+ocr_version="tesseract-5.5.1_leptonica-1.86.0_tessdata-fast-4.1.0_$(uname -m)"
+if [[ ! -f "$ocr_bundle/version" || "$(<"$ocr_bundle/version")" != "$ocr_version" ]]; then
+  if (( ${@[(Ie)--offline]} )); then
+    printf '%s\n' '请先运行 /bin/zsh ./prepare-ocr-mac.sh，准备中英文离线识别资料。' >&2
+    exit 1
+  fi
+  /bin/zsh ./prepare-ocr-mac.sh
+fi
+cargo build --locked --release --bin wenjian-local "$@"
+
+mkdir -p 交付
+staging="$(mktemp -d "$PWD/交付/.build-XXXXXX")"
+cleanup() { rm -rf -- "$staging"; }
+trap cleanup EXIT
+name="问间·原生 Rust 试用"
+bundle="$staging/$name.app"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+install -m 755 "$build_output/wenjian-local" "$bundle/Contents/MacOS/WenjianLocal"
+mkdir -p "$bundle/Contents/Frameworks" "$bundle/Contents/Resources/offline-ocr"
+install -m 755 "$ocr_bundle/libwenjian-ocr.dylib" "$bundle/Contents/Frameworks/libwenjian-ocr.dylib"
+cp -R "$ocr_bundle/models" "$ocr_bundle/licenses" "$bundle/Contents/Resources/offline-ocr/"
+icon="${WENJIAN_NATIVE_ICON:-$PWD/assets/AppIcon.icns}"
+if [[ -f "$icon" ]]; then
+  install -m 644 "$icon" "$bundle/Contents/Resources/AppIcon.icns"
+fi
+cat > "$bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.wenjian.local-rust.native-preview</string>
+    <key>CFBundleName</key><string>问间原生 Rust 试用</string>
+    <key>CFBundleDisplayName</key><string>问间·原生 Rust 试用</string>
+    <key>CFBundleIconFile</key><string>AppIcon.icns</string>
+    <key>CFBundleExecutable</key><string>WenjianLocal</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>44</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+codesign --force --sign - "$bundle/Contents/Frameworks/libwenjian-ocr.dylib"
+codesign --force --sign - "$bundle"
+codesign --verify --deep --strict "$bundle"
+
+output="$PWD/交付/$name.app"
+if [[ -e "$output" ]]; then
+  mv -- "$output" "$staging/previous.app"
+fi
+if ! mv -- "$bundle" "$output"; then
+  if [[ -e "$staging/previous.app" ]]; then
+    mv -- "$staging/previous.app" "$output"
+  fi
+  exit 1
+fi
+archive="$PWD/交付/Wenjian-Rust-0.1-macOS-$(uname -m).zip"
+ditto -c -k --norsrc --keepParent "$output" "$staging/$(basename "$archive")"
+mv -f -- "$staging/$(basename "$archive")" "$archive"
+printf '%s\n' "$output" "$archive"

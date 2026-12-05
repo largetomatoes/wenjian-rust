@@ -1,0 +1,51 @@
+[package]
+name = "wenjian-local"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "wenjian-local"
+
+[features]
+mobile = ["dep:tiny_http"]
+windows-desktop = ["dep:tiny_http", "dep:tao", "dep:wry", "dep:rfd", "dep:windows"]
+
+[lib]
+name = "wenjian_mobile"
+path = "src/mobile.rs"
+crate-type = ["staticlib"]
+
+[[bin]]
+name = "wenjian-windows"
+path = "src/bin/wenjian-windows.rs"
+required-features = ["windows-desktop"]
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+sha2 = "0.10"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+tiny_http = { version = "0.12", optional = true }
+
+libc = "0.2"
+zip = { version = "6", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+scraper = { version = "0.24", default-features = false }
+percent-encoding = "2"
+
+[target.'cfg(windows)'.dependencies]
+tao = { version = "0.38", optional = true }
+wry = { version = "0.58", default-features = false, features = ["os-webview"], optional = true }
+rfd = { version = "0.18", optional = true }
+windows = { version = "0.62", optional = true, features = ["Win32_Security_Credentials", "Win32_System_WinRT", "Media_Ocr", "Graphics_Imaging", "Storage_Streams"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-pdf-kit = "0.3"
+objc2-quartz-core = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-foundation = "0.3"
+objc2-vision = { version = "0.3", default-features = false, features = ["std", "objc2-core-graphics", "objc2-core-foundation", "VNRequest", "VNTypes", "VNObservation", "VNRecognizeTextRequest", "VNRequestHandler"] }
