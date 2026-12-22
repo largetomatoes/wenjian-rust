@@ -45,6 +45,20 @@ jobs:
           curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.1/Wenjian-Rust-0.1-${{ matrix.suffix }}" -o old.${{ matrix.ext }}
           echo "${{ matrix.old }}  old.${{ matrix.ext }}" | sha256sum -c -
           echo "${{ matrix.candidate }}  candidate.${{ matrix.ext }}" | sha256sum -c -
+      - name: Ensure WebView2 runtime on disposable Windows runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $runtime = "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application\*\msedgewebview2.exe"
+          if (-not (Test-Path $runtime)) {
+            $installer = Join-Path $env:RUNNER_TEMP 'webviewruntime.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            $auth = Get-AuthenticodeSignature $installer
+            if ($auth.Status -ne 'Valid' -or $auth.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') { throw 'Unexpected runtime signature' }
+            $proc = Start-Process -Wait -PassThru -FilePath $installer -ArgumentList '/silent','/install'
+            Write-Output "Runtime exit $($proc.ExitCode)"
+          }
+          Get-Item $runtime | Select-Object Name, VersionInfo
       - name: Windows installer, upgrade and WebView2
         if: runner.os == 'Windows'
         shell: bash

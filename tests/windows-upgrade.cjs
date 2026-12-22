@@ -7,7 +7,7 @@ async function until(get,reason){
  for(let i=0;i<90;i++){let v=await get();if(v)return v;await wait(500);}
  throw Error(reason);
 }
-const root=path.join(process.env.RUNNER_TEMP,'Wenjian Rust Test');
+const root=path.join(process.env.RUNNER_TEMP,'WenjianTest');
 const exe=path.join(root,"问间.exe");
 const invisibleTime=1300;
 async function launch(file,port){
@@ -20,6 +20,10 @@ async function launch(file,port){
  console.log("Installed. Starting WebView2");
  const app=spawn(exe,[],{env:{...process.env,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--remote-debugging-port="+port}});
  const endpoint='http://127.0.0.1:'+port;
+ app.on("exit",code=>console.log("App exited",code));
+ await wait(5000);
+ const ps=cmd=>execFileSync('pwsh',['-NoProfile','-Command',cmd],{encoding:'utf8'}).trim();
+ console.log(ps("Get-Process -Id "+app.pid+" -ErrorAction SilentlyContinue | Select-Object ProcessName,MainWindowTitle,Responding; (Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count; exit 0"));
  await until(()=>fetch(endpoint+'/json/version').then(r=>r.ok).catch(()=>false),'No WebView2 runtime or startup failed');
  const client=await chromium.connectOverCDP(endpoint);
  const page=await until(()=>client.contexts().flatMap(c=>c.pages()).find(p=>p.url().startsWith('http://127.0.0.1:')),"No editor");
