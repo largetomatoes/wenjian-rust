@@ -2,9 +2,9 @@
 # Only on the hosted runner's ephemeral emulator, no connected personal devices.
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == "true" ]]
-export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
 image="system-images;android-35;google_apis;x86_64"
-sdkmanager "$image" "emulator" </dev/null
+sdkmanager "$image" "emulator" </dev/null > "$RUNNER_TEMP/sdk.log" || { tail -c 700 "$RUNNER_TEMP/sdk.log"; exit 1; }
 echo no | avdmanager create avd --name wj-ci --package "$image"
 emulator -avd wj-ci -port 5580 -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -cores 2 >"$RUNNER_TEMP/emulator.log" 2>&1 &
 export ANDROID_SERIAL=emulator-5580

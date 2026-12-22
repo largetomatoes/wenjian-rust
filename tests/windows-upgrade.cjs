@@ -11,17 +11,20 @@ const root=path.join(process.env.RUNNER_TEMP,'Wenjian Rust Test');
 const exe=path.join(root,"问间.exe");
 const invisibleTime=1300;
 async function launch(file,port){
+ console.log("Installing",path.basename(file));
  const setup=spawn(file,["/S", "/D="+root],{windowsVerbatimArguments:true});
  const status=await new Promise(resolve=>setup.on('exit',resolve));
  assert.equal(status,0,'silent install');
  assert(fs.existsSync(exe));
  assert(fs.existsSync(path.join(root,"resources/pdf/build/pdf.worker.mjs")));
+ console.log("Installed. Starting WebView2");
  const app=spawn(exe,[],{env:{...process.env,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--remote-debugging-port="+port}});
  const endpoint='http://127.0.0.1:'+port;
  await until(()=>fetch(endpoint+'/json/version').then(r=>r.ok).catch(()=>false),'No WebView2 runtime or startup failed');
  const client=await chromium.connectOverCDP(endpoint);
  const page=await until(()=>client.contexts().flatMap(c=>c.pages()).find(p=>p.url().startsWith('http://127.0.0.1:')),"No editor");
  await page.waitForFunction(()=>typeof window.wenjianClose==="function");
+ console.log("WebView2 ready");
  return {app,client,page};
 }
 async function close({app,client,page}){
@@ -33,7 +36,7 @@ async function main(){
  assert.equal(process.env.GITHUB_ACTIONS,'true');
  const old=await launch(path.resolve('old.exe'),9225);
  await old.page.waitForSelector("#modal[open]");
- await old.page.getByRole("button",{name:"进入问间"}).click();
+ await old.page.evaluate(()=>document.querySelector("#modal .letter button").click());
  assert(await old.page.evaluate(async()=> (await fetch('api/change',{method:'POST',headers:{"Content-Type":"application/json","X-Wenjian-Request":"1"},body:JSON.stringify({action:'new_card',content:'From v0.1 QA'})})).ok));
  await close(old);
  const now=await launch(path.resolve('candidate.exe'),9226);
