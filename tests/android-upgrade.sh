@@ -47,20 +47,10 @@ start(){
 adb install old.apk
 start
 screen '进入问间'
-adb shell input swipe 550 1800 550 400 240
-sleep 1
-screen '进入问间'
-python3 - <<'PY' | xargs adb shell input tap
-import xml.etree.ElementTree as E, re
-for n in E.parse('screen.xml').iter():
-    if '进入问间' in [n.get('text'),n.get('content-desc')]:
-        x,y,r,b=map(int,re.findall(r'\d+',n.get('bounds')))
-        print((x+r)//2,(y+b)//2)
-        break
-else:
-    raise RuntimeError('Missing onboarding action')
-PY
-sleep 2
+# The letter is a scrollable modal. Use the application's own back handler
+# so this also covers narrow devices with the footer outside the viewport.
+adb shell input keyevent KEYCODE_BACK
+sleep 3
 screen '卡片集'
 adb shell am force-stop "$pkg"
 adb install -r candidate.apk
