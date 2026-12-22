@@ -7,6 +7,12 @@ permissions:
   contents: read
 jobs:
   upgrade:
+    # GitHub only exposes draft assets to a push-capable role. Never persist
+    # that token; only the read-only, SHA-pinned download step receives it.
+    permissions:
+      contents: write
+    name: Upgrade on ${{ matrix.os }}
+    if: github.repository == 'largetomatoes/wenjian-rust' && github.ref == 'refs/heads/codex/rust-02-candidate'
     strategy:
       fail-fast: false
       matrix:
