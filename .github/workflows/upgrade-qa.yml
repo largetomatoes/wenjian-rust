@@ -1,0 +1,53 @@
+name: Rust upgrade checks
+on:
+  push:
+    branches: [codex/rust-02-candidate]
+    paths: ['tests/**', '.github/workflows/upgrade-qa.yml']
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            suffix: Windows-x64-Setup.exe
+            ext: exe
+            asset: 920947900
+            old: e18a43437cac2d91fb3cb5e5ff0e85a2f2290aebe4dac590ba027f2d60ca4678
+            candidate: 6fc8245653f2331aa3c18829db3b3e7435bf29829f46fc08e954486deb97886e
+          - os: ubuntu-latest
+            suffix: Android-arm64.apk
+            ext: apk
+            asset: 920947908
+            old: d43c7c06523244d305a8414267ad1ca6211b325713d9e23b32e944c7506b8c93
+            candidate: 0fd2bf7d1489b8923c2517762cd0a93a4a316df3807322ffe291d87b892fb867
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the release installers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/${{ matrix.asset }}" > candidate.${{ matrix.ext }}
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.1/Wenjian-Rust-0.1-${{ matrix.suffix }}" -o old.${{ matrix.ext }}
+          echo "${{ matrix.old }}  old.${{ matrix.ext }}" | sha256sum -c -
+          echo "${{ matrix.candidate }}  candidate.${{ matrix.ext }}" | sha256sum -c -
+      - name: Windows installer, upgrade and WebView2
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          npm install --no-save --ignore-scripts playwright-core@1.56.1
+          node tests/windows-upgrade.cjs
+      - name: Android 0.1 to 0.2 upgrade
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo setfacl -m u:"$USER":rw /dev/kvm
+          bash tests/android-upgrade.sh
