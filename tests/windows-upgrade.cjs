@@ -21,9 +21,18 @@ async function launch(file,port){
  const app=spawn(exe,[],{env:{...process.env,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--remote-debugging-port="+port}});
  const endpoint='http://127.0.0.1:'+port;
  app.on("exit",code=>console.log("App exited",code));
+ app.stderr.on("data",s=>console.log("Wenjian:",s.toString().slice(0,480)));
  await wait(5000);
  const ps=cmd=>execFileSync('pwsh',['-NoProfile','-Command',cmd],{encoding:'utf8'}).trim();
- console.log(ps("Get-Process -Id "+app.pid+" -ErrorAction SilentlyContinue | Select-Object ProcessName,MainWindowTitle,Responding; (Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count; exit 0"));
+ console.log(ps(`$p=Get-Process -Id ${app.pid}
+ $p | Select-Object ProcessName,MainWindowTitle,Responding,MainWindowHandle | ConvertTo-Json
+ Write-Output ("WebViews "+@(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count)
+ if($p.MainWindowHandle -ne 0){
+  Add-Type -AssemblyName UIAutomationClient
+  $win=[System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+  $win.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { Write-Output $_.Current.Name }
+ }
+ exit 0`));
  await until(()=>fetch(endpoint+'/json/version').then(r=>r.ok).catch(()=>false),'No WebView2 runtime or startup failed');
  const client=await chromium.connectOverCDP(endpoint);
  const page=await until(()=>client.contexts().flatMap(c=>c.pages()).find(p=>p.url().startsWith('http://127.0.0.1:')),"No editor");

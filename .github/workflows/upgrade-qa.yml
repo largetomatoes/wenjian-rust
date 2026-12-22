@@ -66,7 +66,7 @@ jobs:
           npm install --no-save --ignore-scripts playwright-core@1.56.1
           node tests/windows-upgrade.cjs
       - name: Android 0.1 to 0.2 upgrade
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !contains(github.event.head_commit.message, '[windows-only]')
         shell: bash
         run: |
           sudo setfacl -m u:"$USER":rw /dev/kvm

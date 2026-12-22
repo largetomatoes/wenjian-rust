@@ -5,11 +5,17 @@ set -euo pipefail
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
 image="system-images;android-35;google_apis;x86_64"
 sdkmanager "$image" "emulator" </dev/null > "$RUNNER_TEMP/sdk.log" || { tail -c 700 "$RUNNER_TEMP/sdk.log"; exit 1; }
-echo no | avdmanager create avd --name wj-ci --package "$image"
+export ANDROID_USER_HOME="$RUNNER_TEMP/wj-android"
+export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+mkdir -p "$ANDROID_AVD_HOME"
+echo no | avdmanager create avd -n wj-ci -k "$image" -p "$ANDROID_AVD_HOME/wj-ci.avd" -d pixel_6
+emulator -list-avds | grep -Fx wj-ci
 emulator -avd wj-ci -port 5580 -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -cores 2 >"$RUNNER_TEMP/emulator.log" 2>&1 &
+emu=$!
 export ANDROID_SERIAL=emulator-5580
 trap 'adb emu kill || true; tail -8 "$RUNNER_TEMP/emulator.log"' EXIT
-timeout 180 adb wait-for-device
+sleep 6; kill -0 "$emu"
+timeout 90 adb wait-for-device
 for tick in {1..100}; do if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi; sleep 2; done
 adb shell getprop ro.product.cpu.abilist | grep arm64-v8a
 adb shell input keyevent 82
