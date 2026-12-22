@@ -77,6 +77,19 @@ pub struct Run {
     pub style: Style,
 }
 
+#[derive(Clone, Copy)]
+pub enum ParagraphKind {
+    Heading,
+    Indented,
+    Quote,
+}
+
+pub struct Paragraph {
+    pub start: usize,
+    pub len: usize,
+    pub kind: ParagraphKind,
+}
+
 pub struct Illustration {
     pub start: usize,
     pub len: usize,
@@ -102,15 +115,29 @@ struct ImageSource {
 pub struct Chapter {
     pub text: String,
     pub runs: Vec<Run>,
+    pub paragraphs: Vec<Paragraph>,
     pub fragments: HashMap<String, usize>,
     pub illustrations: Vec<Illustration>,
     pub footnotes: Vec<Footnote>,
+    pub link_notes: Vec<Footnote>,
+    references: Vec<(usize, usize, String, bool)>,
     pub page_breaks: Vec<(String, usize)>,
     image_sources: Vec<ImageSource>,
     offset: usize,
     pending_space: bool,
     trailing_newlines: usize,
 }
+
+#[derive(Debug)]
+pub(crate) struct EmptySection;
+
+impl std::fmt::Display for EmptySection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("这章没有可显示的内容。")
+    }
+}
+
+impl std::error::Error for EmptySection {}
 
 pub struct Publication {
     archive: ZipArchive<File>,
@@ -236,7 +263,12 @@ impl Publication {
             }
         }
         if (toc.is_empty() || page_links.is_empty())
-            && let Some(ncx) = spine.attribute("toc").and_then(|id| items.get(id))
+            && let Some(ncx) = spine.attribute("toc").and_then(|id| items.get(id)).or_else(|| {
+                // Some EPUB 2 publishers omit the spine toc attribute.
+                let mut candidates = items.values().filter(|item| item.kind == "application/x-dtbncx+xml");
+                let only = candidates.next()?;
+                candidates.next().is_none().then_some(only)
+            })
             && let Ok(xml) = read_entry(&mut archive, &ncx.path, META_LIMIT)
         {
             let (ncx_toc, ncx_pages) = read_ncx(&xml, &ncx.path, &paths);
@@ -292,10 +324,85 @@ impl Publication {
         self.spine_sections.get(spine_index).copied().flatten()
     }
 
+    // Keep the spine intact: bookmarks, marks and printed page labels use
+    // original chapter numbers. Only sequential navigation skips blank dividers.
+    pub fn reading_chapter(&mut self, mut index: usize, direction: isize)
+        -> Result<Option<(usize, Chapter)>>
+    {
+        for _ in 0..32 {
+            if index >= self.chapters.len() {
+                return if direction == 0 { Err("无法找到这一章节。".into()) } else { Ok(None) };
+            }
+            match self.chapter(index) {
+                Ok(chapter) => return Ok(Some((index, chapter))),
+                Err(error) if direction != 0 && error.is::<EmptySection>() => {
+                    let Some(next) = index.checked_add_signed(direction.signum()) else {
+                        return Ok(None);
+                    };
+                    index = next;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err("连续空白章节过多，请从目录选择正文。".into())
+    }
+
+    pub fn opening_chapter(&mut self, index: usize) -> Result<(usize, Chapter)> {
+        let index = index.min(self.chapters.len() - 1);
+        if let Some(chapter) = self.reading_chapter(index, 1)? {
+            return Ok(chapter);
+        }
+        if index > 0 && let Some(chapter) = self.reading_chapter(index - 1, -1)? {
+            return Ok(chapter);
+        }
+        Err(EmptySection.into())
+    }
+
+    pub fn current_entry(&self, chapter: usize, fragments: &HashMap<String, usize>, at: usize)
+        -> Option<usize>
+    {
+        self.toc.iter().enumerate()
+            .filter(|(_, entry)| entry.chapter == chapter)
+            .filter_map(|(i, entry)| {
+                let position = match &entry.fragment {
+                    Some(id) => *fragments.get(id)?,
+                    None => 0,
+                };
+                (position <= at).then_some((position, i))
+            })
+            .max().map(|(_, i)| i)
+    }
+
+    pub fn current_title(&self, chapter: usize, fragments: &HashMap<String, usize>, at: usize) -> &str {
+        self.current_entry(chapter, fragments, at)
+            .map_or(self.chapters[chapter].title.as_str(), |i| self.toc[i].title.as_str())
+    }
+
     pub fn chapter(&mut self, index: usize) -> Result<Chapter> {
         let mut output = self.chapter_text(index)?;
         let mut remaining = CHAPTER_IMAGES_LIMIT;
         let base = &self.chapters[index].path;
+        // Resolve only visible chapters. Indexing/search never needs to inflate remote note files.
+        let mut groups = std::collections::BTreeMap::<String, Vec<_>>::new();
+        for (start, len, href, explicit) in std::mem::take(&mut output.references) {
+            if let Some((path, Some(id))) = resolve(base, &href) {
+                groups
+                    .entry(path)
+                    .or_default()
+                    .push((start, len, id, explicit));
+            }
+        }
+        let mut budget = 6 * 1024 * 1024;
+        for (path, refs) in groups.into_iter().take(12) {
+            let Ok(input) = read_entry(&mut self.archive, &path, budget.min(CHAPTER_LIMIT)) else {
+                continue;
+            };
+            budget = budget.saturating_sub(input.len() as u64);
+            resolve_notes(&mut output, &Html::parse_document(&input), refs);
+            if budget == 0 {
+                break;
+            }
+        }
         for source in std::mem::take(&mut output.image_sources) {
             let Some((path, _)) = resolve(base, &source.href) else {
                 continue;
@@ -366,7 +473,10 @@ impl Publication {
             }
         }
         if output.text.trim().is_empty() {
-            return Err("这章没有可显示的内容。".into());
+            if body.select(&Selector::parse("svg, object, iframe, video, audio, canvas").unwrap()).next().is_some() {
+                return Err("本节包含暂不支持的嵌入内容，请从目录打开下一节。".into());
+            }
+            return Err(EmptySection.into());
         }
         Ok(output)
     }
@@ -682,6 +792,8 @@ fn walk(element: ElementRef<'_>, inherited: Style, out: &mut Chapter, depth: usi
     if block {
         out.line_break(if matches!(tag, "li" | "tr") { 1 } else { 2 });
     }
+    let start = out.offset;
+    let start_byte = out.text.len();
     if let Some(id) = element
         .attr("id")
         .or_else(|| element.attr("name"))
@@ -734,7 +846,44 @@ fn walk(element: ElementRef<'_>, inherited: Style, out: &mut Chapter, depth: usi
             }
         }
     }
+    if tag == "a"
+        && out.offset > start
+        && out.offset - start <= 64
+        && out.references.len() < 512
+        && let Some(href) = element
+            .attr("href")
+            .filter(|s| s.contains('#') && s.len() <= 2048)
+    {
+        let explicit = has_token(element.attr("epub:type"), "noteref")
+            || has_token(element.attr("role"), "doc-noteref")
+            || element.attr("class").is_some_and(|s| s.contains("noteref"));
+        if explicit || out.offset - start <= 12 {
+            out.references
+                .push((start, out.offset - start, href.to_owned(), explicit));
+        }
+    }
     if block {
+        let kind = match tag {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => Some(ParagraphKind::Heading),
+            "blockquote" => Some(ParagraphKind::Quote),
+            "p" if out.text[start_byte..]
+                .chars()
+                .take(32)
+                .any(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')) =>
+            {
+                Some(ParagraphKind::Indented)
+            }
+            _ => None,
+        };
+        if let Some(kind) = kind
+            && out.offset > start
+        {
+            out.paragraphs.push(Paragraph {
+                start,
+                len: out.offset - start,
+                kind,
+            });
+        }
         out.line_break(if matches!(tag, "li" | "tr") { 1 } else { 2 });
     }
     if matches!(tag, "td" | "th") {
@@ -824,4 +973,98 @@ impl Chapter {
             }
         }
     }
+}
+
+// Do not replace the anchor text or renumber the chapter. Stored locations are UTF-16 offsets.
+fn resolve_notes(out: &mut Chapter, doc: &Html, refs: Vec<(usize, usize, String, bool)>) {
+    let mut wanted = HashMap::<String, Vec<_>>::new();
+    for (start, len, id, explicit) in refs {
+        wanted.entry(id).or_default().push((start, len, explicit));
+    }
+    for element in doc.select(&Selector::parse("[id], a[name]").unwrap()) {
+        let Some(id) = element.attr("id").or_else(|| element.attr("name")) else {
+            continue;
+        };
+        let Some(links) = wanted.remove(id) else {
+            continue;
+        };
+        let semantic = |e: ElementRef<'_>| {
+            ["footnote", "endnote"]
+                .iter()
+                .any(|k| has_token(e.attr("epub:type"), k))
+                || matches!(e.attr("role"), Some("doc-footnote" | "doc-endnote"))
+                || e.attr("class").is_some_and(|s| {
+                    s.split_whitespace()
+                        .any(|w| matches!(w, "footnote" | "endnote"))
+                })
+        };
+        let parent = element
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .take(3)
+            .find(|p| matches!(p.value().name(), "p" | "li" | "aside") || semantic(*p));
+        let note = if matches!(element.value().name(), "a" | "span" | "sup") {
+            parent.unwrap_or(element)
+        } else {
+            element
+        };
+        let known = semantic(element) || semantic(note);
+        if !known && !links.iter().any(|r| r.2) {
+            continue;
+        }
+        let body = note
+            .text()
+            .flat_map(str::chars)
+            .take(4096)
+            .collect::<String>();
+        let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        if body.is_empty() {
+            continue;
+        }
+        for (start, len, explicit) in links {
+            if known || explicit {
+                out.link_notes.push(Footnote {
+                    start,
+                    len,
+                    text: body.clone(),
+                    leading_break: false,
+                })
+            }
+        }
+        if wanted.is_empty() {
+            break;
+        }
+    }
+}
+#[test]
+fn local_note_links_keep_utf16_offsets_and_ignore_other_links() {
+    let doc = Html::parse_document(
+        r##"<body><p>字🎵<a epub:type="noteref" href="#n">[1]</a><a href="#c">目录</a></p><aside id="n" role="doc-footnote">附注原话</aside><p id="c">下一节</p></body>"##,
+    );
+    let mut chapter = Chapter::default();
+    walk(
+        doc.select(&Selector::parse("body").unwrap())
+            .next()
+            .unwrap(),
+        Style::Text,
+        &mut chapter,
+        0,
+    )
+    .unwrap();
+    let before = chapter.text.clone();
+    let refs = std::mem::take(&mut chapter.references)
+        .into_iter()
+        .map(|(s, l, h, e)| (s, l, resolve("a.xhtml", &h).unwrap().1.unwrap(), e))
+        .collect();
+    resolve_notes(&mut chapter, &doc, refs);
+    assert_eq!(before, chapter.text);
+    assert_eq!(chapter.link_notes.len(), 1);
+    let n = &chapter.link_notes[0];
+    assert_eq!(n.text, "附注原话");
+    assert_eq!(
+        String::from_utf16(&before.encode_utf16().collect::<Vec<_>>()[n.start..n.start + n.len])
+            .unwrap(),
+        "[1]"
+    );
+    assert!(resolve("a.xhtml", "https://example.org/#n").is_none());
 }

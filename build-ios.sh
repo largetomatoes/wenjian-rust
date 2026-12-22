@@ -2,7 +2,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 source mobile/release-paths.sh
-dist="$PWD/交付"
+dist="${WENJIAN_OUTPUT_DIR:-$PWD/交付}"
 stage="$PWD/target/ios-packaging"
 artifacts="${CARGO_TARGET_DIR:-$PWD/target}"
 mkdir -p "$stage" "$dist"
@@ -29,11 +29,11 @@ build() {
   if [[ "$sdk" == iphonesimulator ]]; then
     codesign --force --sign - "$app"
     codesign --verify --strict "$app"
-    ditto -c -k --keepParent "$app" "$dist/Wenjian-Rust-0.1-iOS-Simulator-arm64.zip"
+    ditto -c -k --norsrc --keepParent "$app" "$dist/Wenjian-Rust-0.2-iOS-Simulator-arm64.zip"
   else
     mkdir -p "$root/Payload"
     ditto "$app" "$root/Payload/Wenjian.app"
-    ditto -c -k --keepParent "$root/Payload" "$dist/Wenjian-Rust-0.1-iOS-Unsigned.ipa"
+    ditto -c -k --norsrc --keepParent "$root/Payload" "$dist/Wenjian-Rust-0.2-iOS-Unsigned.ipa"
   fi
   file "$app/Wenjian"
 }

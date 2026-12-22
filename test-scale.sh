@@ -53,7 +53,7 @@ def epub(path, chapters):
             archive.writestr(f"c{i}.xhtml", f'<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>第 {i + 1} 章</h1>{text}</body></html>')
 
 
-application = pathlib.Path.cwd() / "交付/问间·原生 Rust 试用.app/Contents/MacOS/WenjianLocal"
+application = pathlib.Path(os.environ.get("WENJIAN_TEST_MAC_APP", pathlib.Path.cwd() / "交付/问间·Rust.app/Contents/MacOS/WenjianLocal"))
 with tempfile.TemporaryDirectory(prefix="wenjian-scale-test-") as temporary:
     base = pathlib.Path(temporary)
     sample = base / "scale.pdf"
@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory(prefix="wenjian-scale-test-") as temporary:
     result = base / "scale-result.json"
     proc = subprocess.run(
         [application, "--smoke-scale", base / "library", sample, result],
-        capture_output=True, text=True, timeout=70 + min(int(os.environ.get("WENJIAN_SOAK_SECONDS", 0)), 120),
+        capture_output=True, text=True, timeout=70 + min(int(os.environ.get("WENJIAN_SOAK_SECONDS", 0)), 14_400),
     )
     if proc.stderr:
         print(proc.stderr.strip())

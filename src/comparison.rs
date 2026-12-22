@@ -153,7 +153,7 @@ impl Comparison {
             );
             notices.addObserver_selector_name_object(
                 owner,
-                sel!(compareLocationChanged:),
+                sel!(epubViewportResized:),
                 Some(NSViewFrameDidChangeNotification),
                 Some(&epub.view),
             );
@@ -266,8 +266,8 @@ impl Comparison {
             BookFormat::Epub => {
                 let mut publication = Publication::open(&path)?;
                 store.remember_epub_chapters(&book.id, &publication)?;
-                let index = book.page.min(publication.chapters.len() - 1);
-                let mut text = publication.chapter(index)?;
+                let (index, mut text) = publication.opening_chapter(book.page)?;
+                if index != book.page { book.offset = 0; }
                 let marks = store.page_highlights(&book.id, index)?;
                 self.clear();
                 self.epub.view.setHidden(false);
@@ -276,8 +276,16 @@ impl Comparison {
                     index,
                     fragments: std::mem::take(&mut text.fragments),
                     pages: None,
-                    index_job: epub_pages::Job::start(path).ok(),
+                    index_job: epub_pages::Job::start(path, store.root()).ok(),
                 });
+                self.epub.style.set(
+                    crate::local_ui::load::<crate::epub_view::Preferences>(
+                        store.root(),
+                        &format!("type-{}", book.id),
+                    )
+                    .unwrap_or_default()
+                    .normalized(),
+                );
                 self.epub.display(&text, &marks, book.offset);
             }
         }
@@ -372,7 +380,7 @@ impl Comparison {
         }
     }
 
-    fn update_controls(&self) {
+    pub(crate) fn update_controls(&self) {
         self.epub.refresh_pagination();
         let loaded = self.book.is_some();
         self.swap.setEnabled(loaded);
@@ -382,6 +390,13 @@ impl Comparison {
         self.chapter_menu.setHidden(self.chapter.is_none());
         self.recognize.setHidden(self.document.is_none());
         let (label, tip, available) = if let Some(chapter) = &self.chapter {
+            let title = chapter.publication.current_title(
+                chapter.index, &chapter.fragments, self.epub.scroll_offset(),
+            );
+            if let Some(item) = self.chapter_menu.itemAtIndex(0) {
+                let label = ns(&format!("目录 · {title}"));
+                if item.title() != label { item.setTitle(&label); }
+            }
             if let Some(pages) = &chapter.pages {
                 let (label, tip) = pages.current(Location {
                     chapter: chapter.index,
@@ -417,6 +432,9 @@ impl Comparison {
             chapter.index_job = None;
             chapter.pages = result.ok();
             self.update_controls();
+        }
+        if !self.scan.pending() || (!allow_ocr && !self.scan.busy()) {
+            return Ok(None);
         }
         self.scan.poll_scheduled(
             store,
@@ -486,25 +504,32 @@ impl Comparison {
         offset: usize,
         store: &Store,
     ) -> Result<()> {
+        self.navigate_epub(index, fragment, offset, 0, store)
+    }
+
+    fn navigate_epub(
+        &mut self, index: usize, fragment: Option<&str>, offset: usize, direction: isize, store: &Store,
+    ) -> Result<()> {
         self.persist(store)?;
         let chapter = self.chapter.as_mut().ok_or("请先打开对照书。")?;
+        let resolve = |fragments: &HashMap<String, usize>| -> Result<usize> {
+            match fragment {
+                Some(id) => fragments.get(id).copied()
+                    .ok_or_else(|| "对照书的目录链接缺少定位点。".into()),
+                None => Ok(offset),
+            }
+        };
         if index == chapter.index {
-            self.epub.scroll_to(
-                fragment
-                    .and_then(|id| chapter.fragments.get(id))
-                    .copied()
-                    .unwrap_or(offset),
-            );
+            self.epub.scroll_to(resolve(&chapter.fragments)?);
         } else {
-            let mut text = chapter.publication.chapter(index)?;
+            let Some((index, mut text)) = chapter.publication.reading_chapter(index, direction)? else {
+                return Ok(());
+            };
+            let target = resolve(&text.fragments)?;
             let book = self.book.as_ref().ok_or("请先打开对照书。")?;
             let marks = store.page_highlights(&book.id, index)?;
             chapter.index = index;
             chapter.fragments = std::mem::take(&mut text.fragments);
-            let target = fragment
-                .and_then(|id| chapter.fragments.get(id))
-                .copied()
-                .unwrap_or(offset);
             self.epub.display(&text, &marks, target);
             self.update_chapters();
         }
@@ -539,7 +564,7 @@ impl Comparison {
                 .filter(|&index| index < chapter.publication.chapters.len())
             {
                 self.epub.begin_turn(step);
-                return self.move_epub(index, None, if step < 0 { usize::MAX } else { 0 }, store);
+                return self.navigate_epub(index, None, if step < 0 { usize::MAX } else { 0 }, step, store);
             }
             return Ok(());
         }
@@ -553,7 +578,7 @@ impl Comparison {
                 .checked_add_signed(step)
                 .filter(|&index| index < chapter.publication.chapters.len())
             {
-                self.move_epub(index, None, 0, store)?;
+                self.navigate_epub(index, None, 0, step, store)?;
             }
         } else if let Some(page) = self
             .pdf_page()
@@ -678,9 +703,8 @@ impl Comparison {
 
     pub fn reload_marks(&mut self, store: &Store) -> Result<()> {
         if let Some(chapter) = self.chapter.as_ref() {
-            let offset = self.epub.scroll_offset();
-            let index = chapter.index;
-            self.move_epub(index, None, offset, store)?;
+            let book = self.book.as_ref().ok_or("请先打开对照书。")?;
+            self.epub.replace_highlights(&store.page_highlights(&book.id, chapter.index)?);
         } else {
             self.overlays.clear();
             self.refresh(store, false)?;

@@ -21,6 +21,9 @@ function element(tag, attributes = {}, ...children) {
 }
 
 async function api(path, options) {
+  if(settings?.profile && options?.method==="POST"){
+    options.headers={...options.headers,"X-Wenjian-Profile":settings.profile};
+  }
   const reply = await fetch(path, options);
   const data = await reply.json();
   if (!reply.ok) throw new Error(data.error || "无法完成这项操作。");
@@ -96,7 +99,10 @@ function requireDraftFlush(event) {
 }
 modal.addEventListener("cancel", requireDraftFlush);
 
-async function navigate(view) {
+let navigationId=0;
+async function navigate(view,resume=false) {
+  const request=++navigationId;
+  const entering=view==="library"&&currentView!=="library";
   if (pendingEditor) {
     await pendingEditor.flush();
     pendingEditor.close();
@@ -104,9 +110,22 @@ async function navigate(view) {
   }
   modal.close();
   await reader.close();
+  if(request!==navigationId)return;
   currentView = view;
   document.querySelectorAll("[data-view]").forEach(node => node.setAttribute("aria-current", String(node.dataset.view === view)));
   const draw = {questions: showQuestions, library: showLibrary, cards: showCards, articles: showArticles}[view];
+  if(entering&&resume){
+    const catalog=await api("api/catalog");
+    if(request!==navigationId)return;
+    if(catalog.recent){
+      try{await reader.open(catalog.recent);return;}
+      catch(error){
+        if(request!==navigationId)return;
+        await reader.close();
+        tell("上次阅读的书暂时无法打开，请从书库中选择。",true);
+      }
+    }
+  }
   await draw();
 }
 
@@ -268,6 +287,7 @@ async function showLibrary() {
   };
   search.oninput=render; folder.onchange=render;render();
   workspace.replaceChildren(heading("读书",
+    catalog.pending?button("继续过程笔记",()=>reader.resumeProcess()):null,
     window.ipc?button("Zotero",showZotero):null,button("+ 文件夹",()=>askName("新建文件夹","文件夹名称",async name=>{await change("folder",{name});modal.close();await showLibrary();})),
     button("+ 导入书籍",()=>{
       const id=Number(folder.value);
@@ -430,7 +450,71 @@ async function letter(initial=false) {
   dialog("一封给使用者的信",box);
 }
 
+async function mobileCloud(){
+  const status=element("p",{class:"muted",role:"status"});
+  const versions=element("div",{class:"dialog-form"});
+  const copies=element("div",{class:"dialog-form"});
+  const controls=element("div",{class:"actions"});
+  const account=input("坚果云邮箱"),pass=input("第三方应用密码");
+  account.type="email";account.autocapitalize="none";account.autocomplete="off";
+  pass.type="password";pass.autocomplete="off";
+  const send=(operation,extra={})=>api("api/cloud",{method:"POST",headers:{"X-Wenjian-Request":"1","Content-Type":"application/json"},body:JSON.stringify({operation,...extra})});
+  let timer,submitting=false;
+  const active=()=>modal.open&&status.isConnected;
+  function busy(flag){
+    for(const b of modal.querySelectorAll(".dialog-form button"))b.disabled=flag;
+  }
+  async function refresh(){
+    clearTimeout(timer);
+    if(!active())return;
+    const state=await send("status");
+    if(!active())return;
+    busy(state.busy);
+    if(state.busy){
+      status.textContent="正在与坚果云传输，请保持问间在前台…";
+      timer=setTimeout(()=>refresh().catch(error=>{status.textContent=error.message;busy(false);}),1200);
+      return;
+    }
+    const r=state.result||{};
+    status.textContent=r.error||r.message||"仅同步问间 Rust 资料库。";
+    versions.replaceChildren(...(r.versions||[]).map(v=>button(
+      (v.base?"本机对应 · ":"")+v.books+" 本书 · "+v.id.slice(0,8)+" · 下载副本",
+      ()=>run("pull_version",{id:v.id}))));
+    copies.replaceChildren();
+    for(const [ts,profile] of [[null,"original"],...state.copies]){
+      const label=profile==="original"?"本机原资料库":"云端副本 · "+(ts?new Date(ts*1000).toLocaleString():profile.slice(-8));
+      if(profile===state.current)copies.append(element("strong",{},"正在使用 · "+label));
+      else copies.append(button((profile===r.downloaded?"打开刚下载的副本":"切换到 "+label),()=>run("switch",{profile}),profile===r.downloaded?"primary":""));
+    }
+  }
+  async function run(action,data={}){
+    if(submitting)return;
+    submitting=true;
+    busy(true);
+    try{
+      await pendingEditor?.flush();await reader.flush();
+      const result=await send(action,data);
+      if(result.reload){location.reload();return;}
+      await refresh();
+    }catch(error){status.textContent=error.message;busy(false);}
+    finally{submitting=false;}
+  }
+  const connect=button("验证并保存连接",()=>{
+    const password=pass.value;pass.value="";
+    return run("connect",{account:account.value.trim(),password});
+  },"primary");
+  controls.append(button("检查连接",()=>run("check")),button("上传本机资料",()=>run("push")),
+    button("下载独立副本",()=>run("pull")),button("查看云端版本",()=>run("review")));
+  const credentials=element("details",{},element("summary",{},"连接或更换账号"),
+    element("div",{class:"dialog-form"},account,pass,connect,button("清除连接",()=>run("forget"),"quiet")));
+  dialog("坚果云同步",element("div",{class:"dialog-form"},status,credentials,controls,versions,
+    element("p",{class:"muted"},"包含笔记与书籍。下载后手动打开副本，可随时切回本机原资料库。"),copies));
+  modal.addEventListener("close",()=>{if(!active())clearTimeout(timer);},{once:true});
+  await refresh();
+}
+
 function nutstore(){
+  if(settings.mobile)return mobileCloud();
   const operate=async operation=>{
     await pendingEditor?.flush();
     await reader.flush();
@@ -457,18 +541,20 @@ function nutstore(){
     element("div",{class:"actions"},
       button("检查连接",()=>operate("check")),
       button("上传本机资料",()=>operate("push")),
-      button("下载到新资料库",()=>operate("pull"))),
+      button("下载到新资料库",()=>operate("pull")),button("查看云端版本",()=>operate("review"))),
     element("p",{class:"muted"},"下载包含笔记和书籍。退出再打开后进入下载的副本。"),
     button("清除已保存的连接",()=>operate("forget"),"quiet")));
 }
 
 document.querySelector("#settings").onclick=guard(async()=>{
   const actions=element("div",{class:"dialog-form"});
-  if(window.ipc)actions.append(button("坚果云同步",nutstore));
+  if(window.ipc||settings?.mobile)actions.append(button("坚果云同步",nutstore));
   for (const [name,action] of [["完整备份","backup"],["从 Mac 或 Windows 恢复资料库","restore"],["打开已恢复的资料库","choose-library"]]){
     if(window.ipc)actions.append(button(name,async()=>{await reader.flush();window.ipc.postMessage(action);}));
   }
-  actions.append(button("给使用者的一封信",()=>letter()),element("p",{class:"muted"},settings?.mobile?"问间 Rust · 0.1":"问间 Rust · 0.1· Windows 预览"));
+  if(window.ipc)actions.append(button("检查更新",()=>window.ipc.postMessage("update")),
+    button("保存并退出问间",()=>window.wenjianClose(false),"quiet"));
+  actions.append(button("给使用者的一封信",()=>letter()),element("p",{class:"muted"},"问间·Rust 0.2（57）"));
   dialog("设置",actions);
 });
 window.wenjianNativeBusy=()=>{
@@ -479,6 +565,11 @@ window.wenjianNativeBusy=()=>{
 window.wenjianNativeResult=result=>{
   if(modal.open){
     modal.querySelector("[data-native-status]")?.remove();
+    modal.querySelector(".remote-versions")?.remove();
+    if(result?.versions?.length)modal.append(element("div",{class:"dialog-form remote-versions"},result.versions.map(v=>
+      button((v.base?"本机对应 · ":"")+v.books+" 本书 · "+v.id.slice(0,8)+" · 下载副本",async()=>{
+        await reader.flush();window.ipc.postMessage(JSON.stringify({operation:"pull_version",id:v.id}));
+      }))));
     if(result?.error||result?.message)modal.append(element("p",{role:"status",class:"native-status",data:{nativeStatus:""}},result.error||result.message));
   }
   if(result?.error) tell(result.error,true);
@@ -495,13 +586,13 @@ window.wenjianMobileBack=()=>{
   if(currentView!=="questions"){void navigate("questions").catch(error=>tell(error.message,true));return true;}
   return false;
 };
-window.wenjianClose=guard(async()=>{
+window.wenjianClose=guard(async(hide)=>{
   await pendingEditor?.flush();
   await reader.flush();
-  window.ipc?.postMessage("exit");
+  window.ipc?.postMessage(hide===true?"hide":"exit");
 });
 document.querySelector("#home").onclick=guard(()=>navigate("questions"));
-for (const node of document.querySelectorAll("[data-view]")) node.onclick=guard(()=>navigate(node.dataset.view));
+for (const node of document.querySelectorAll("[data-view]")) node.onclick=guard(()=>navigate(node.dataset.view,true));
 
 try {
   settings=await api("api/settings");

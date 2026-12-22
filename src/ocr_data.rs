@@ -27,14 +27,14 @@ impl PageRect {
 
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Glyph {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) bounds: PageRect,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Line {
     pub(crate) text: String,
     pub(crate) bounds: PageRect,
@@ -42,7 +42,7 @@ pub(crate) struct Line {
     pub(crate) glyphs: Vec<Glyph>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OcrPage {
     pub(crate) revision: u32,
     pub(crate) lines: Vec<Line>,
@@ -53,4 +53,19 @@ impl OcrPage {
         self.revision == CACHE_REVISION && !self.lines.is_empty()
     }
 
+}
+
+impl PageRect {
+    pub fn union(self, other: Self) -> Self {
+        let left = self.x.min(other.x);
+        let bottom = self.y.min(other.y);
+        let right = (self.x + self.width).max(other.x + other.width);
+        let top = (self.y + self.height).max(other.y + other.height);
+        Self {
+            x: left,
+            y: bottom,
+            width: right - left,
+            height: top - bottom,
+        }
+    }
 }

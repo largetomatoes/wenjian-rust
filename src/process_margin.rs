@@ -239,10 +239,25 @@ pub(crate) fn comment_label(m: MainThreadMarker, value: &str, width: f64) -> Ret
 
 type Leader = (NSPoint, f64, NSPoint);
 
+#[derive(Default)]
+pub(crate) struct LineState {
+    paths: RefCell<Vec<Leader>>,
+    emphasis: RefCell<Option<(Instant, Vec<NSRect>)>>,
+}
+
+struct Disclosure {
+    id: i64,
+    button: Retained<NSButton>,
+    body: Retained<NSTextField>,
+    detail: Retained<NSButton>,
+    full_height: f64,
+    folded: Cell<bool>,
+}
+
 define_class!(
     #[unsafe(super(NSView, NSResponder))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = RefCell<Vec<Leader>>]
+    #[ivars = LineState]
     pub(crate) struct Leaders;
     impl Leaders {
         #[unsafe(method(hitTest:))]
@@ -253,7 +268,7 @@ define_class!(
             appearance::color(0xb4c2b8, 0x6e8277).setStroke();
             let path = NSBezierPath::bezierPath();
             path.setLineWidth(0.8);
-            for &(start, margin, end) in self.ivars().borrow().iter() {
+            for &(start, margin, end) in self.ivars().paths.borrow().iter() {
                 let distance = (end.x - margin).max(1.0);
                 path.moveToPoint(start);
                 path.lineToPoint(NSPoint::new(margin, start.y));
@@ -264,6 +279,15 @@ define_class!(
                 );
             }
             path.stroke();
+            if let Some((expires, rects)) = self.ivars().emphasis.borrow().as_ref()
+                && *expires > Instant::now() {
+                appearance::color(0x698568, 0xbfd8b6).setStroke();
+                for &frame in rects {
+                    let outline = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(frame, 2., 2.);
+                    outline.setLineWidth(1.5);
+                    outline.stroke();
+                }
+            }
         }
     }
 );
@@ -274,6 +298,7 @@ pub(crate) struct MarginColumn {
     scroll: Retained<NSScrollView>,
     list: Retained<crate::reading_shelf_rail::ShelfList>,
     rows: Vec<(i64, crate::store::Anchor, Retained<NSBox>)>,
+    disclosures: Vec<Disclosure>,
     source_positions: RefCell<Vec<Option<NSPoint>>>,
     last_geometry: Cell<Option<(NSRect, [f64; 5])>>,
     last_offset: Cell<Option<f64>>,
@@ -302,6 +327,7 @@ impl MarginColumn {
         let muted = crate::reader_header::muted();
         let edge = crate::reader_header::rule();
         let mut top = 6.0;
+        let mut disclosures = Vec::new();
         for (mark, body) in notes {
             let extra = if can_delete { 23.0 } else { 0.0 };
             let label = serif_note_label(
@@ -313,7 +339,13 @@ impl MarginColumn {
                 &ink,
                 0,
             );
-            let height = label.frame().size.height + 10.0;
+            let full_height = label.frame().size.height;
+            let footer = if full_height > 9. * 17.5 + 2. {
+                21.
+            } else {
+                0.
+            };
+            let height = full_height + 10.0 + footer;
             let row = appearance::bordered_surface(
                 m,
                 rect(4.0, top, width - 8.0, height),
@@ -321,19 +353,41 @@ impl MarginColumn {
                 &edge,
                 4.0,
             );
-            label.setFrameOrigin(NSPoint::new(7.0, 5.0));
+            label.setFrameOrigin(NSPoint::new(7.0, 5.0 + footer));
             row.addSubview(&label);
             let details = button(
                 owner,
                 "",
                 sel!(openMarginNoteDetail:),
-                rect(0.0, 0.0, width - 8.0 - extra, height),
+                rect(0.0, footer, width - 8.0 - extra, height - footer),
             );
             appearance::toolbar_button(&details);
             details.setAccessibilityLabel(Some(&ns(&body)));
             details.setToolTip(Some(&ns("打开过程笔记详情")));
             details.setTag(mark.id as isize);
             row.addSubview(&details);
+            if footer > 0. {
+                let control = button(
+                    owner,
+                    "收起",
+                    sel!(toggleMarginLength:),
+                    rect(4., 1., (width - 16. - extra).max(10.), footer),
+                );
+                appearance::toolbar_button(&control);
+                control.setAlignment(NSTextAlignment::Left);
+                control.setFont(Some(&NSFont::systemFontOfSize(11.)));
+                control.setContentTintColor(Some(&muted));
+                control.setTag(mark.id as isize);
+                row.addSubview(&control);
+                disclosures.push(Disclosure {
+                    id: mark.id,
+                    button: control,
+                    body: label,
+                    detail: details,
+                    full_height,
+                    folded: Cell::new(false),
+                });
+            }
             if can_delete {
                 let delete = button(
                     owner,
@@ -363,7 +417,7 @@ impl MarginColumn {
         view.addSubview(&scroll);
         let bounds = workspace.bounds();
         let lines: Retained<Leaders> = unsafe {
-            msg_send![super(m.alloc::<Leaders>().set_ivars(RefCell::new(Vec::new()))), initWithFrame: bounds]
+            msg_send![super(m.alloc::<Leaders>().set_ivars(LineState::default())), initWithFrame: bounds]
         };
         lines.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
@@ -377,6 +431,7 @@ impl MarginColumn {
             scroll,
             list,
             rows,
+            disclosures,
             source_positions: RefCell::new(Vec::new()),
             last_geometry: Cell::new(None),
             last_offset: Cell::new(None),
@@ -386,6 +441,60 @@ impl MarginColumn {
     pub fn remove(&self) {
         self.lines.removeFromSuperview();
         self.view.removeFromSuperview();
+    }
+
+    pub fn toggle_length(&self, id: i64) {
+        let Some(d) = self.disclosures.iter().find(|d| d.id == id) else {
+            return;
+        };
+        let Some((_, _, row)) = self.rows.iter().find(|r| r.0 == id) else {
+            return;
+        };
+        let folded = !d.folded.get();
+        d.folded.set(folded);
+        let h = if folded {
+            4. * 17.5 + 2.
+        } else {
+            d.full_height
+        };
+        d.button
+            .setTitle(&ns(if folded { "展开全文" } else { "收起" }));
+        d.body.setMaximumNumberOfLines(if folded { 4 } else { 0 });
+        d.body
+            .setFrameSize(NSSize::new(d.body.frame().size.width, h));
+        d.detail
+            .setFrameSize(NSSize::new(d.detail.frame().size.width, h + 10.));
+        row.setFrameSize(NSSize::new(row.frame().size.width, h + 31.));
+        self.last_geometry.set(None);
+    }
+
+    pub fn reveal_quote(&self, id: i64, anchor: &crate::store::Anchor) {
+        let same = |a: &crate::store::Anchor| {
+            a.page == anchor.page
+                && a.start == anchor.start
+                && a.len == anchor.len
+                && a.quote == anchor.quote
+        };
+        if let Some(row) = self
+            .rows
+            .iter()
+            .find(|r| r.0 == id)
+            .or_else(|| self.rows.iter().find(|r| same(&r.1)))
+        {
+            self.reveal(row.0);
+        }
+    }
+
+    pub fn emphasize(&self, id: i64, rects: impl FnOnce(&crate::store::Anchor) -> Vec<NSRect>) {
+        if let Some((_, anchor, _)) = self.rows.iter().find(|r| r.0 == id) {
+            let frames = rects(anchor)
+                .into_iter()
+                .map(|r| self.lines.convertRect_fromView(r, None))
+                .collect();
+            *self.lines.ivars().emphasis.borrow_mut() =
+                Some((Instant::now() + Duration::from_millis(1200), frames));
+            self.lines.setNeedsDisplay(true);
+        }
     }
 
     pub fn reveal(&self, id: i64) {
@@ -405,6 +514,17 @@ impl MarginColumn {
             self.view.setFrameOrigin(frame.origin);
         }
         let moved = self.last_geometry.replace(Some((frame, stamp))) != Some((frame, stamp));
+        let pulse = &self.lines.ivars().emphasis;
+        if moved
+            || pulse
+                .borrow()
+                .as_ref()
+                .is_some_and(|(until, _)| Instant::now() >= *until)
+        {
+            if pulse.borrow_mut().take().is_some() {
+                self.lines.setNeedsDisplay(true);
+            }
+        }
         if moved {
             let mut positions = self.source_positions.borrow_mut();
             positions.clear();
@@ -445,7 +565,7 @@ impl MarginColumn {
             return;
         }
         let margin = viewport.origin.x + viewport.size.width + 1.0;
-        let mut current = self.lines.ivars().borrow_mut();
+        let mut current = self.lines.ivars().paths.borrow_mut();
         let updated = self
             .rows
             .iter()
@@ -471,7 +591,7 @@ impl MarginColumn {
     }
 
     pub fn line_count(&self) -> usize {
-        self.lines.ivars().borrow().len()
+        self.lines.ivars().paths.borrow().len()
     }
 
     pub fn scroll_offset(&self) -> f64 {

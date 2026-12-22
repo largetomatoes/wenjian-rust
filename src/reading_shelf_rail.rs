@@ -250,7 +250,6 @@ pub struct Rail {
     search: Retained<NSSearchField>,
     scope: ScopeControl,
     reading_status: Retained<NSPopUpButton>,
-    heading: ScopeHeading,
     list: Retained<NSScrollView>,
     empty: Retained<NSView>,
     empty_text: Retained<NSTextField>,
@@ -317,7 +316,8 @@ impl Rail {
         }
         let search = NSSearchField::initWithFrame(m.alloc(), NSRect::ZERO);
         search.setPlaceholderString(Some(&ns("搜索书名、作者或笔记")));
-        search.setSendsSearchStringImmediately(true);
+        // Let AppKit coalesce rapid typing and input method composition.
+        search.setSendsSearchStringImmediately(false);
         unsafe {
             search.setTarget(Some(owner));
             search.setAction(Some(sel!(filterReadingShelf:)));
@@ -339,8 +339,7 @@ impl Rail {
             rect(0.0, 0.0, 219.0, 1.0),
             &rail_border(),
         ));
-        let heading = ScopeHeading::new(m, &view, height - 233.0);
-        let list = list_scroll(m, rect(0.0, 0.0, 219.0, height - 234.0));
+        let list = list_scroll(m, rect(0.0, 0.0, 219.0, height - 210.0));
         list.setAutoresizingMask(A::ViewHeightSizable);
         view.addSubview(&list);
         let empty = NSView::initWithFrame(m.alloc(), rect(12.0, height - 368.0, 196.0, 112.0));
@@ -380,7 +379,6 @@ impl Rail {
             search,
             scope,
             reading_status,
-            heading,
             list,
             empty,
             empty_text,
@@ -392,6 +390,10 @@ impl Rail {
             selected: None,
             last_filter: None,
         }
+    }
+
+    pub fn rehearsed_contains_book(&self, book: &str) -> bool {
+        self.ids.iter().any(|entry| entry == book) && self.empty.isHidden()
     }
 
     pub fn rehearsed_first_card_visible(&self) -> bool {
@@ -496,13 +498,13 @@ impl Rail {
                 .find(|folder| folder.id == id)
                 .map_or("全部图书", |folder| folder.name.as_str()),
         };
-        self.scope.update(name, &format!("{} 本", in_folder.len()));
         let count = if found.len() == in_folder.len() {
             format!("{} 本", in_folder.len())
         } else {
             format!("{} / {} 本", found.len(), in_folder.len())
         };
-        self.heading.update(name, &count);
+        self.scope.update(name, &count);
+        self.list.setHidden(found.is_empty());
         self.empty.setHidden(!found.is_empty());
         let empty_text = if !text.is_empty() {
             "没有找到匹配的书籍"
@@ -537,7 +539,7 @@ impl Rail {
         let doc = ShelfList::new(m, viewport.size);
         let mut top = 2.0;
         let title_ink = appearance::color(0x3f4d43, 0xd2dcd4);
-        let metadata_ink = appearance::color(0x92998d, 0xaebbac);
+        let metadata_ink = appearance::color(0x657365, 0xb7c4b4);
         for (index, book) in found.into_iter().enumerate() {
             let (face, byline) = shelf_entry(
                 owner,
@@ -727,7 +729,7 @@ pub(crate) fn collection_drawer(
             &count.map(|value| value.to_string()).unwrap_or_default(),
             rect(viewport.width - 42.0 - tools_width, 8.0, 35.0, 18.0),
             11.0,
-            &appearance::color(0x8a9685, 0xa3b39f),
+            &appearance::color(0x62755f, 0xb4c4ae),
         );
         number.setIdentifier(Some(&ns("folder-book-count")));
         number.setAlignment(NSTextAlignment::Right);
@@ -894,7 +896,7 @@ pub(crate) fn shelf_entry(
 fn set_selected(face: &NSBox, active: bool) {
     if active {
         face.setFillColor(&appearance::color(0xffffff, 0x343e35));
-        face.setBorderColor(&appearance::color(0xdce3d7, 0x576955));
+        face.setBorderColor(&appearance::color(0xb7c9b4, 0x698464));
     } else {
         face.setFillColor(&NSColor::clearColor());
         face.setBorderColor(&NSColor::clearColor());
@@ -902,13 +904,14 @@ fn set_selected(face: &NSBox, active: bool) {
 }
 
 fn book_byline(book: &Book) -> String {
-    let author = if book.author.trim().is_empty() {
-        "作者未填写"
-    } else {
-        &book.author
-    };
-    if book.format == BookFormat::Pdf && book.page > 0 {
-        format!("{author} · 第 {} 页", book.page + 1)
+    let author = book.author.trim();
+    if book.format == BookFormat::Pdf {
+        let position = format!("第 {} 页", book.page + 1);
+        if author.is_empty() {
+            position
+        } else {
+            format!("{author} · {position}")
+        }
     } else {
         author.to_owned()
     }

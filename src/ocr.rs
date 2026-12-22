@@ -50,19 +50,6 @@ impl PageRect {
             .max(0.0);
         dx * dx + dy * dy
     }
-
-    pub fn union(self, other: Self) -> Self {
-        let left = self.x.min(other.x);
-        let bottom = self.y.min(other.y);
-        let right = (self.x + self.width).max(other.x + other.width);
-        let top = (self.y + self.height).max(other.y + other.height);
-        Self {
-            x: left,
-            y: bottom,
-            width: right - left,
-            height: top - bottom,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,8 +89,8 @@ impl Engine {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Cursor {
-    line: usize,
-    glyph: usize,
+    pub(crate) line: usize,
+    pub(crate) glyph: usize,
 }
 
 impl OcrPage {
@@ -307,7 +294,7 @@ fn detect_text(image: &CGImage, to_page: impl Fn(PageRect) -> PageRect) -> Resul
     request.setUsesLanguageCorrection(false);
     let supported = unsafe { request.supportedRecognitionLanguagesAndReturnError() }
         .map_err(|e| e.localizedDescription().to_string())?;
-    let languages: Vec<_> = ["zh-Hans", "en-US"]
+    let languages: Vec<_> = ["zh-Hans", "zh-Hant", "en-US"]
         .into_iter()
         .map(NSString::from_str)
         .filter(|language| supported.to_vec().iter().any(|item| item == language))

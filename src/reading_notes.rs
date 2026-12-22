@@ -240,8 +240,9 @@ impl Store {
         let mut query = self.db.prepare_cached(
             "SELECT m.id,b.title,m.page,b.format,CASE WHEN p.mark_id IS NOT NULL THEN 2 ELSE m.kind END,
              substr(COALESCE(p.body,m.quote),1,100),b.author,
-             COALESCE((SELECT c.title FROM pdf_chapters c WHERE c.book_id=b.id AND c.start_page<=m.page
-             ORDER BY c.start_page DESC LIMIT 1),'')
+             CASE WHEN b.format='epub' THEN COALESCE((SELECT title FROM epub_chapter_titles WHERE book_id=b.id AND section=m.page),'')
+              ELSE COALESCE((SELECT c.title FROM pdf_chapters c WHERE c.book_id=b.id AND c.start_page<=m.page
+             ORDER BY c.start_page DESC LIMIT 1),'') END
              FROM question_reading_links l JOIN marks m ON m.id=l.mark_id JOIN books b ON b.id=m.book_id
              LEFT JOIN process_note_at_mark p ON p.mark_id=m.id
              WHERE l.question_id=?1 AND m.plugin_archived_at IS NULL AND b.plugin_archived_at IS NULL ORDER BY l.linked_at DESC,m.id DESC",

@@ -9,6 +9,7 @@ mod backup;
 mod board;
 mod board_format;
 mod board_lookup;
+mod backlinks;
 mod book_scan;
 mod bookshelf;
 mod bookshelf_view;
@@ -25,17 +26,25 @@ mod cross_routes;
 mod drag;
 mod epub;
 mod epub_pages;
+mod epub_toc;
 mod epub_view;
 mod first_run;
 mod first_run_data;
+mod laptop_update;
+mod last_reading;
+mod local_ui;
 mod legacy_migration;
 mod library_search;
 mod library_search_view;
 mod mark_colors;
 mod mark_color_data;
 mod native_sync;
+#[cfg(all(test,feature="mobile"))]
+mod mobile_cloud;
 mod ocr;
 mod ocr_data;
+mod ocr_correction;
+mod oss_backup;
 mod pdf;
 mod pdf_chapters;
 mod pdf_chapters_view;
@@ -66,6 +75,7 @@ mod recovery_view;
 mod scan_reader;
 mod search;
 mod store;
+mod sync_schedule;
 mod workspace_history;
 mod workspace_overlay;
 mod workspace_settings;
@@ -133,6 +143,14 @@ fn run() -> Result<()> {
             return Err("迁移只接受副本路径和新资料目录。".into());
         }
         return legacy_migration::migrate(mtm, &source, &output);
+    }
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--migrate-legacy-backup")) {
+        let source = PathBuf::from(args.next().ok_or("缺少旧版备份文件。")?);
+        let target = PathBuf::from(args.next().ok_or("缺少新资料库的位置。")?);
+        if args.next().is_some() {
+            return Err("迁移只接受备份文件和新的资料库目录。".into());
+        }
+        return legacy_migration::migrate_backup(mtm, &source, &target);
     }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--restore-to")) {
         let backup = PathBuf::from(args.next().ok_or("缺少备份路径。")?);
@@ -211,8 +229,15 @@ fn run() -> Result<()> {
         return Err("不支持的参数。".into());
     }
     let mut root = PathBuf::from(std::env::var_os("HOME").ok_or("无法找到个人目录。")?);
-    root.extend(["Library", "Application Support", "WenjianRustNativePreview"]);
+    let library = if is_mac_candidate() { "WenjianRustMacCandidate" } else { "WenjianRustNativePreview" };
+    root.extend(["Library", "Application Support", library]);
     app::run(&root, mtm, None, None)
+}
+
+fn is_mac_candidate() -> bool {
+    objc2_foundation::NSBundle::mainBundle()
+        .bundleIdentifier()
+        .is_some_and(|id| id.to_string() == "com.wenjian.local-rust.mac-candidate")
 }
 
 fn watch_ocr_parent(args: &mut impl Iterator<Item = std::ffi::OsString>) -> Result<()> {

@@ -83,6 +83,7 @@ pub struct EditorState {
     owner: Weak<Controller>,
     storage: Retained<NSTextStorage>,
     change: std::cell::Cell<u64>,
+    drop_caret: std::cell::Cell<Option<NSRect>>,
     placeholder: std::cell::Cell<Option<&'static str>>,
 }
 
@@ -96,6 +97,10 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_editor(&self, dirty: NSRect) {
             let _: () = unsafe { msg_send![super(self), drawRect: dirty] };
+            if let Some(frame) = self.ivars().drop_caret.get() {
+                crate::appearance::color(0x426745,0xb5d2a3).setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(frame,1.,1.).fill();
+            }
             if let Some(placeholder) = self.ivars().placeholder.get()
                 && self.isEditable() && self.storage().length() == 0
             {
@@ -138,14 +143,28 @@ define_class!(
 
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, drag: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if self.our_drag(drag).is_some() { return NSDragOperation::Copy; }
+            if self.our_drag(drag).is_some() {
+                self.preview_drop(drag);
+                return NSDragOperation::Copy;
+            }
+            self.set_drop_caret(None);
             unsafe { msg_send![super(self), draggingEntered: drag] }
         }
 
         #[unsafe(method(draggingUpdated:))]
         fn dragging_updated(&self, drag: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if self.our_drag(drag).is_some() { return NSDragOperation::Copy; }
+            if self.our_drag(drag).is_some() {
+                self.preview_drop(drag);
+                return NSDragOperation::Copy;
+            }
+            self.set_drop_caret(None);
             unsafe { msg_send![super(self), draggingUpdated: drag] }
+        }
+
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, drag: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            if self.ivars().drop_caret.get().is_some() { self.set_drop_caret(None); }
+            else { let _:()=unsafe { msg_send![super(self),draggingExited: drag] }; }
         }
 
         #[unsafe(method(prepareForDragOperation:))]
@@ -156,6 +175,7 @@ define_class!(
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drag(&self, drag: &ProtocolObject<dyn NSDraggingInfo>) -> objc2::runtime::Bool {
+            self.set_drop_caret(None);
             if let Some((source, token)) = self.our_drag(drag) {
                 let point = self.convertPoint_fromView(drag.draggingLocation(), None);
                 let offset = self.characterIndexForInsertionAtPoint(point).min(self.storage().length());
@@ -181,6 +201,7 @@ impl BoardView {
             owner: Weak::new(owner),
             storage,
             change: std::cell::Cell::new(0),
+            drop_caret: Default::default(),
             placeholder: std::cell::Cell::new(None),
         });
         let editor: Retained<Self> = unsafe {
@@ -203,6 +224,29 @@ impl BoardView {
         self.registerForDraggedTypes(&NSArray::from_retained_slice(&[
             crate::drag::pasteboard_type(),
         ]));
+    }
+
+    fn set_drop_caret(&self, next: Option<NSRect>) {
+        let old=self.ivars().drop_caret.replace(next);
+        if old!=next {
+            if let Some(frame)=old {self.setNeedsDisplayInRect(frame);}
+            if let Some(frame)=next {self.setNeedsDisplayInRect(frame);}
+        }
+    }
+
+    fn preview_drop(&self,drag: &ProtocolObject<dyn NSDraggingInfo>) {
+        let Some(window)=self.window() else {return};
+        let point=self.convertPoint_fromView(drag.draggingLocation(),None);
+        let offset=self.characterIndexForInsertionAtPoint(point).min(self.storage().length());
+        let screen=unsafe { NSTextInputClient::firstRectForCharacterRange_actualRange(
+            self.as_super(), NSRange::new(offset,0),std::ptr::null_mut()) };
+        let mut caret=self.convertRect_fromView(window.convertRectFromScreen(screen),None);
+        if caret.size.height<1. || !caret.origin.x.is_finite() || !caret.origin.y.is_finite() {
+            let origin=self.textContainerOrigin();
+            caret=NSRect::new(NSPoint::new(origin.x+5.,origin.y),NSSize::new(2.,20.));
+        }
+        caret.size.width=2.;
+        self.set_drop_caret(Some(caret));
     }
 
     fn our_drag(

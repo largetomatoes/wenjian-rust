@@ -80,23 +80,60 @@ impl Recovery {
     }
 
     pub fn start(&mut self, source: PathBuf, target: PathBuf) -> Result<()> {
+        let destination = target.clone();
+        self.start_worker(target, "正在校验并恢复备份…", move || {
+            backup::restore_new(&source, &destination)
+        })
+    }
+
+    pub fn start_legacy(&mut self, source: PathBuf, target: PathBuf) -> Result<()> {
+        let destination = target.clone();
+        self.start_worker(target, "正在校验并迁移旧版备份…", move || {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .arg("--migrate-legacy-backup")
+                .arg(source)
+                .arg(destination)
+                .stdin(std::process::Stdio::null())
+                .output()?;
+            if !result.status.success() {
+                let message = String::from_utf8_lossy(&result.stderr);
+                return Err(if message.trim().is_empty() {
+                    "旧版资料迁移中断。已保留原备份。".into()
+                } else {
+                    message.trim().to_owned().into()
+                });
+            }
+            let counts: std::collections::BTreeMap<String, usize> =
+                serde_json::from_slice(&result.stdout)?;
+            Ok(counts
+                .get("book_files_verified")
+                .copied()
+                .unwrap_or_default())
+        })
+    }
+
+    fn start_worker(
+        &mut self,
+        target: PathBuf,
+        title: &str,
+        work: impl FnOnce() -> Result<usize> + Send + 'static,
+    ) -> Result<()> {
         if self.busy() {
             self.show();
-            return Err("已有一份备份正在恢复。".into());
+            return Err("已有一份备份正在处理。".into());
         }
         let (send, result) = mpsc::sync_channel(1);
-        let destination = target.clone();
         std::thread::Builder::new()
             .name("wenjian-library-restore".into())
             .spawn(move || {
-                let _ = send.send(backup::restore_new(&source, &destination));
+                let _ = send.send(work());
             })?;
         self.job = Some(Job { target, result });
         self.restored = None;
         self.open.setEnabled(false);
-        self.message.setStringValue(&ns("正在校验并恢复备份…"));
+        self.message.setStringValue(&ns(title));
         self.details
-            .setStringValue(&ns("校验完成后可单独打开恢复的资料库。"));
+            .setStringValue(&ns("校验完成后可单独打开新资料库。"));
         unsafe { self.progress.startAnimation(None) };
         self.show();
         Ok(())

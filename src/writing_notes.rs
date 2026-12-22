@@ -8,7 +8,7 @@ use objc2_app_kit::*;
 use objc2_foundation::{NSNotificationCenter, NSPoint, NSRange, NSRect, NSSize};
 use std::time::Instant;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Target {
     Note(String, Option<i64>),
     Mark(i64),
@@ -22,12 +22,35 @@ struct Entry {
     updated_at: i64,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum ShelfScope {
     All,
     Unfiled,
     Folder(i64),
     Book(String),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Resume {
+    source: usize,
+    scopes: [ShelfScope; 2],
+    query: String,
+    books: String,
+    topics: Vec<String>,
+    chapter: Option<String>,
+    marks: bool,
+    current: Option<Target>,
+    caret: usize,
+    limit: usize,
+}
+
+struct PageCursor {
+    allowed: std::collections::HashSet<String>,
+    query: String,
+    chapter: Option<String>,
+    marks: bool,
+    generation: crate::sync_schedule::Generation,
+    total: usize,
 }
 
 pub struct Notes {
@@ -58,7 +81,9 @@ pub struct Notes {
     result_limit: usize,
     show_marks: bool,
     current: Option<Target>,
+    resume_caret: Option<usize>,
     entries: Vec<Entry>,
+    cursor: Option<PageCursor>,
 }
 
 impl Notes {
@@ -331,12 +356,62 @@ impl Notes {
             result_limit: 60,
             show_marks: false,
             current: None,
+            resume_caret: None,
             entries: Vec::new(),
+            cursor: None,
         }
+    }
+
+    pub(crate) fn snapshot(&self) -> Resume {
+        Resume {
+            source: self.last_source,
+            scopes: self.source_scopes.clone(),
+            query: self.query.stringValue().to_string(),
+            books: self.source_query.stringValue().to_string(),
+            topics: self.active_topics.clone(),
+            chapter: self
+                .chapter_filter
+                .titleOfSelectedItem()
+                .filter(|_| self.chapter_filter.indexOfSelectedItem() > 0)
+                .map(|t| t.to_string()),
+            marks: self.show_marks,
+            current: self.current.clone(),
+            limit: self.result_limit,
+            caret: NSTextInputClient::selectedRange(self.reading_text.as_super()).location,
+        }
+    }
+
+    pub(crate) fn restore(&mut self, r: Resume) {
+        self.last_source = r.source.min(1);
+        self.source.setSelectedSegment(self.last_source as isize);
+        self.scopes.clear();
+        self.source_scopes = r.scopes;
+        self.query.setStringValue(&ns(&r.query));
+        self.source_query.setStringValue(&ns(&r.books));
+        self.active_topics = r.topics;
+        if let Some(title) = r.chapter {
+            self.chapter_filter.addItemWithTitle(&ns(&title));
+            self.chapter_filter.selectItemWithTitle(&ns(&title));
+        }
+        self.show_marks = r.marks;
+        if r.marks {
+            self.records.setTitle(&ns("▾ 摘录与批注"));
+        }
+        self.current = r.current;
+        self.resume_caret = Some(r.caret);
+        self.result_limit = r.limit.clamp(60, 1200);
+    }
+
+    pub fn reopen(&mut self, owner: &Controller, store: &mut Store) -> Result<()> {
+        self.reload_results(owner, store, true)
     }
 
     pub fn source(&self) -> Option<Target> {
         self.current.clone()
+    }
+
+    pub fn rehearse_body(&self) -> String {
+        self.reading_text.string().to_string()
     }
 
     pub fn selected_title(&self) -> String {
@@ -396,6 +471,40 @@ impl Notes {
     }
 
     pub fn load_more(&mut self, owner: &Controller, store: &mut Store) -> Result<()> {
+        self.flush(store)?;
+        let cursor = self.cursor.as_ref().filter(|cursor|
+            cursor.marks == self.show_marks && cursor.query == self.query.stringValue().to_string().trim().to_lowercase());
+        if let Some(cursor) = cursor
+            && cursor.generation == crate::sync_schedule::Generation::read(store)?
+            && let Some(doc) = self.list.documentView()
+        {
+            let offset = self.entries.len();
+            let (added, total) = page_entries(store, &cursor.allowed, &cursor.query,
+                &self.active_topics, cursor.chapter.as_deref(), self.show_marks, 60, offset)?;
+            if total == cursor.total && !added.is_empty()
+                && cursor.generation == crate::sync_schedule::Generation::read(store)? {
+                let clip = self.list.contentView();
+                let viewport = clip.bounds();
+                let previous = doc.frame().size;
+                let height = viewport.size.height.max((offset + added.len()) as f64 * 103.);
+                let dy = height - previous.height;
+                // Keep existing targets and the current editor intact. AppKit's
+                // document origin is at the bottom, so move old rows up together.
+                doc.setFrameSize(NSSize::new(previous.width, height));
+                for child in doc.subviews().iter() {
+                    let origin = child.frame().origin;
+                    child.setFrameOrigin(NSPoint::new(origin.x, origin.y + dy));
+                }
+                self.entries.extend(added);
+                self.result_limit = self.entries.len();
+                self.render_rows(owner, &doc, height, offset);
+                self.more.setHidden(self.entries.len() >= total);
+                clip.scrollToPoint(NSPoint::new(0., (viewport.origin.y+dy).max(0.)));
+                self.list.reflectScrolledClipView(&clip);
+                return Ok(());
+            }
+        }
+        // A save can reorder rows. Re-read a coherent list if its generation changed.
         self.result_limit = self.result_limit.saturating_add(60);
         self.reload_results(owner, store, true)
     }
@@ -451,20 +560,19 @@ impl Notes {
                 self.scopes.push(key);
             }
         };
+        let mut title_counts = std::collections::HashMap::<&str, usize>::new();
+        let mut occupied = std::collections::HashSet::new();
+        for book in &book_matches {
+            *title_counts.entry(book.title.as_str()).or_default() += 1;
+            if let Some(id) = book.folder { occupied.insert(id); }
+        }
         for folder in &folders {
-            if book_matches
-                .iter()
-                .any(|book| book.folder == Some(folder.id))
-            {
+            if occupied.contains(&folder.id) {
                 append(&folder.name, ShelfScope::Folder(folder.id));
             }
         }
         for book in &book_matches {
-            let same_title = book_matches
-                .iter()
-                .filter(|other| other.title == book.title)
-                .count()
-                > 1;
+            let same_title = title_counts[book.title.as_str()] > 1;
             let title = if same_title && !book.author.is_empty() {
                 format!("《{}》 · {}", book.title, book.author)
             } else {
@@ -501,7 +609,7 @@ impl Notes {
         let text = self.query.stringValue().to_string().trim().to_lowercase();
         self.topics = values_in_scope(
             store,
-            "SELECT book_id,topic FROM reading_note_topics ORDER BY topic COLLATE NOCASE",
+            "SELECT book_id,topic FROM reading_note_topics t WHERE board_id=0 OR EXISTS (SELECT 1 FROM reading_boards r WHERE r.id=t.board_id AND r.plugin_archived_at IS NULL) ORDER BY topic COLLATE NOCASE",
             &allowed,
         )?;
         let chapters = values_in_scope(
@@ -510,7 +618,7 @@ impl Notes {
              UNION SELECT m.book_id,COALESCE(e.title,'EPUB 第 '||(m.page+1)||' 节')
                  FROM marks m JOIN books b ON b.id=m.book_id
                  LEFT JOIN epub_chapter_titles e ON e.book_id=m.book_id AND e.section=m.page
-             WHERE b.format='epub' ORDER BY 2",
+             WHERE b.format='epub' AND m.plugin_archived_at IS NULL ORDER BY 2",
             &allowed,
         )?;
         self.active_topics
@@ -534,6 +642,7 @@ impl Notes {
         self.topic_filter.selectItemAtIndex(0);
         let chapter = update_filter(&self.chapter_filter, "更多筛选", &chapters);
         let show_marks = self.show_marks;
+        let generation = crate::sync_schedule::Generation::read(store)?;
         let (entries, total) = source_entries(
             store,
             &allowed,
@@ -543,6 +652,7 @@ impl Notes {
             show_marks,
             self.result_limit,
         )?;
+        self.cursor = Some(PageCursor { allowed, query: text, chapter, marks: show_marks, generation, total });
         self.entries = entries;
         self.more.setHidden(self.entries.len() == total);
         self.count.setStringValue(&ns(&format!(
@@ -564,10 +674,45 @@ impl Notes {
         let height = viewport.size.height.max(self.entries.len() as f64 * 103.0);
         let m = owner.mtm();
         let doc = NSView::initWithFrame(m.alloc(), rect(0.0, 0.0, 272.0, height));
+        self.render_rows(owner, &doc, height, 0);
+        self.list.setDocumentView(Some(&doc));
+        let clip = self.list.contentView();
+        clip.scrollToPoint(NSPoint::new(
+            0.0,
+            (height - viewport.size.height - previous_top).max(0.0),
+        ));
+        self.list.reflectScrolledClipView(&clip);
+        if let Some(target) = &self.current {
+            if let Some(i) = self.entries.iter().position(|e| &e.target == target) {
+                let restoring = self.resume_caret.is_some();
+                self.select(store, i)?;
+                if restoring {
+                    doc.scrollRectToVisible(rect(
+                        0.0,
+                        height - (i + 1) as f64 * 103.0,
+                        260.0,
+                        103.0,
+                    ));
+                }
+            } else {
+                self.current = None;
+                self.resume_caret = None;
+                self.detail.setHidden(true);
+                self.empty.setHidden(false);
+                self.update_delete(store);
+            }
+        } else {
+            self.resume_caret = None;
+        }
+        Ok(())
+    }
+
+    fn render_rows(&self, owner:&Controller, doc:&NSView, height:f64, start:usize) {
+        let m=owner.mtm();
         let ink = appearance::color(0x36483e, 0xcbdcd2);
         let soft = appearance::color(0x7a8b73, 0xb6c3ad);
         let rule = appearance::color(0xe0e5d9, 0x3a4238);
-        for (index, entry) in self.entries.iter().enumerate() {
+        for (index, entry) in self.entries.iter().enumerate().skip(start) {
             let top = height - index as f64 * 103.0;
             doc.addSubview(&appearance::surface(
                 m,
@@ -616,14 +761,6 @@ impl Notes {
             control.setAccessibilityLabel(Some(&ns(&entry.title)));
             doc.addSubview(&control);
         }
-        self.list.setDocumentView(Some(&doc));
-        let clip = self.list.contentView();
-        clip.scrollToPoint(NSPoint::new(
-            0.0,
-            (height - viewport.size.height - previous_top).max(0.0),
-        ));
-        self.list.reflectScrolledClipView(&clip);
-        Ok(())
     }
 
     pub fn changed(&mut self) {
@@ -679,6 +816,17 @@ impl Notes {
             return Ok(());
         };
         let editable = matches!(entry.target, Target::Note(..));
+        let title = match &entry.target {
+            Target::Note(book, id) => {
+                store
+                    .reading_boards(book)?
+                    .into_iter()
+                    .find(|b| b.id == *id)
+                    .ok_or("笔记已归档或不存在。")?
+                    .title
+            }
+            Target::Mark(_) => entry.title.clone(),
+        };
         let body = match &entry.target {
             Target::Note(book, id) => match id {
                 Some(id) => crate::reading_boards::read(&store.db, *id)?.2.body,
@@ -688,18 +836,41 @@ impl Notes {
                 let mark = store.reading_mark(*id)?.ok_or("找不到原文。")?;
                 match store.process_note(*id)? {
                     Some(note) => format!("{}\n\n{}", mark.anchor.quote, note.body),
-                    None => mark.anchor.quote,
+                    None => match store.zotero_annotation(*id)? {
+                        Some(z) if !z.comment.is_empty() => {
+                            format!("{}\n\n{}", mark.anchor.quote, z.comment)
+                        }
+                        _ => mark.anchor.quote,
+                    },
                 }
             }
         };
+        let same = self.current.as_ref() == Some(&entry.target);
+        let saved = self.resume_caret.take();
+        if saved.is_none()
+            && same
+            && self.reading_title.stringValue().to_string() == title
+            && board::encode(self.reading_text.storage())? == body
+        {
+            return Ok(());
+        }
+        let caret = saved.unwrap_or_else(|| {
+            if same {
+                NSTextInputClient::selectedRange(self.reading_text.as_super()).location
+            } else {
+                0
+            }
+        });
         let (content, _) = board::decode(&body, &NSFont::systemFontOfSize(16.0), self.view.mtm())?;
-        self.reading_title.setStringValue(&ns(&entry.title));
+        self.reading_title.setStringValue(&ns(&title));
         self.reading_title.setEditable(editable);
         self.reading_text.setEditable(editable);
         self.reading_text.setAllowsUndo(false);
         self.reading_text.storage().setAttributedString(&content);
         self.reading_text.setAllowsUndo(true);
-        self.reading_text.setSelectedRange(NSRange::new(0, 0));
+        let range = NSRange::new(caret.min(self.reading_text.string().length()), 0);
+        self.reading_text.setSelectedRange(range);
+        self.reading_text.scrollRangeToVisible(range);
         self.notice.setStringValue(&ns(""));
         self.current = Some(entry.target.clone());
         self.update_delete(store);
@@ -767,22 +938,36 @@ fn source_entries(
     marks: bool,
     limit: usize,
 ) -> Result<(Vec<Entry>, usize)> {
+    page_entries(store, allowed, text, topic, chapter, marks, limit, 0)
+}
+
+fn page_entries(
+    store: &Store,
+    allowed: &std::collections::HashSet<String>,
+    text: &str,
+    topic: &[String],
+    chapter: Option<&str>,
+    marks: bool,
+    limit: usize,
+    offset: usize,
+) -> Result<(Vec<Entry>, usize)> {
     let allowed_json = serde_json::to_string(allowed)?;
     let topic_json = serde_json::to_string(topic)?;
     let mut query = store.db.prepare_cached(if marks {
         "WITH matched AS (
-           SELECT b.id book,m.id,CASE WHEN p.mark_id IS NULL THEN '摘录与高亮' ELSE '过程笔记' END title,
-             b.title book_title,m.created_at updated,substr(COALESCE(p.body,m.quote),1,140) excerpt,
+           SELECT b.id book,m.id,CASE WHEN p.mark_id IS NOT NULL THEN '过程笔记' WHEN z.mark_id IS NOT NULL THEN 'Zotero 批注' ELSE '摘录与高亮' END title,
+             b.title book_title,m.created_at updated,substr(COALESCE(p.body,NULLIF(z.comment,''),m.quote),1,140) excerpt,
              row_number() OVER (PARTITION BY COALESCE(p.note_id,m.id) ORDER BY m.id) anchor_rank
            FROM marks m JOIN books b ON b.id=m.book_id LEFT JOIN process_note_at_mark p ON p.mark_id=m.id
+           LEFT JOIN zotero_annotations z ON z.mark_id=m.id
            WHERE b.id IN (SELECT value FROM json_each(?4)) AND m.plugin_archived_at IS NULL AND b.plugin_archived_at IS NULL
-             AND (?1='' OR instr(lower(b.title),?1)>0 OR instr(lower(m.quote),?1)>0 OR instr(lower(COALESCE(p.body,'')),?1)>0)
+             AND (?1='' OR instr(lower(b.title),?1)>0 OR instr(lower(m.quote),?1)>0 OR instr(lower(COALESCE(p.body,'')),?1)>0 OR instr(lower(z.comment),?1)>0)
              AND NOT EXISTS(SELECT 1 FROM json_each(?2) chosen WHERE NOT EXISTS(SELECT 1 FROM reading_note_topics t
-                         WHERE t.book_id=b.id AND t.topic=chosen.value))
+                         WHERE t.book_id=b.id AND t.topic=chosen.value AND (t.board_id=0 OR EXISTS (SELECT 1 FROM reading_boards r WHERE r.id=t.board_id AND r.plugin_archived_at IS NULL))))
              AND (?3 IS NULL OR ?3=CASE WHEN b.format='epub' THEN COALESCE((SELECT title FROM epub_chapter_titles e WHERE e.book_id=m.book_id AND e.section=m.page),'EPUB 第 '||(m.page+1)||' 节')
                     ELSE (SELECT c.title FROM pdf_chapters c WHERE c.book_id=m.book_id AND c.start_page<=m.page ORDER BY c.start_page DESC LIMIT 1) END)
          ) SELECT book,id,title,book_title,updated,excerpt,count(*) OVER()
-           FROM matched WHERE anchor_rank=1 ORDER BY updated DESC,id DESC,book LIMIT ?5"
+           FROM matched WHERE anchor_rank=1 ORDER BY updated DESC,id DESC,book LIMIT ?5 OFFSET ?6"
     } else {
         "WITH reading_books AS (
            SELECT b.id book,NULL id,b.reading_note_title title,b.title book_title,MAX(COALESCE(d.updated_at,0),COALESCE(n.saved_at,0)) updated,
@@ -808,15 +993,15 @@ fn source_entries(
              JOIN marks source ON source.id=json_extract(cite.value,'$.value.id')
              WHERE json_extract(cite.value,'$.kind')='citation'
                AND json_extract(cite.value,'$.value.target') IS NULL
-               AND source.book_id IN (SELECT value FROM json_each(?4))))
+               AND source.plugin_archived_at IS NULL AND source.book_id IN (SELECT value FROM json_each(?4))))
            AND (?1='' OR instr(lower(title),?1)>0 OR instr(lower(book_title),?1)>0 OR instr(lower(visible),?1)>0
              OR EXISTS(SELECT 1 FROM reading_note_topics t WHERE t.book_id=n.book AND t.board_id=COALESCE(n.id,0) AND instr(lower(t.topic),?1)>0)
              OR EXISTS(SELECT 1 FROM json_each(n.parts) r JOIN marks m ON m.id=json_extract(r.value,'$.value.id')
                        JOIN books b ON b.id=m.book_id WHERE json_extract(r.value,'$.kind')='citation'
                        AND json_extract(r.value,'$.value.target') IS NULL
-                       AND (instr(lower(m.quote),?1)>0 OR instr(lower(b.title),?1)>0
+                       AND m.plugin_archived_at IS NULL AND b.plugin_archived_at IS NULL AND (instr(lower(m.quote),?1)>0 OR instr(lower(b.title),?1)>0
                             OR EXISTS(SELECT 1 FROM mark_segments part JOIN marks segment ON segment.id=part.mark_id
-                                WHERE part.root_id=m.id AND instr(lower(segment.quote),?1)>0)))
+                                WHERE part.root_id=m.id AND segment.plugin_archived_at IS NULL AND instr(lower(segment.quote),?1)>0)))
              OR EXISTS(SELECT 1 FROM json_each(n.parts) r
                        JOIN board_connections c ON c.id=json_extract(r.value,'$.value.id')
                        JOIN board_connection_versions v ON v.connection_id=c.id AND v.version=c.version
@@ -828,13 +1013,13 @@ fn source_entries(
            AND (?3 IS NULL OR EXISTS(
              SELECT 1 FROM json_each(n.parts) r
              JOIN marks m ON m.id=json_extract(r.value,'$.value.id') JOIN books b ON b.id=m.book_id
-             WHERE json_extract(r.value,'$.kind')='citation' AND json_extract(r.value,'$.value.target') IS NULL
+             WHERE m.plugin_archived_at IS NULL AND b.plugin_archived_at IS NULL AND json_extract(r.value,'$.kind')='citation' AND json_extract(r.value,'$.value.target') IS NULL
                AND ?3=CASE WHEN b.format='epub' THEN COALESCE((SELECT title FROM epub_chapter_titles e WHERE e.book_id=m.book_id AND e.section=m.page),'EPUB 第 '||(m.page+1)||' 节')
                   ELSE (SELECT c.title FROM pdf_chapters c WHERE c.book_id=m.book_id AND c.start_page<=m.page ORDER BY c.start_page DESC LIMIT 1) END
            ))
-         ) SELECT *,count(*) OVER() FROM hits ORDER BY updated DESC,id DESC,book LIMIT ?5"
+         ) SELECT *,count(*) OVER() FROM hits ORDER BY updated DESC,id DESC,book LIMIT ?5 OFFSET ?7"
     })?;
-    let parameters = rusqlite::params![text, topic_json, chapter, allowed_json, limit,];
+    let parameters = rusqlite::params![text, topic_json, chapter, allowed_json, limit, offset];
     let mut rows = if marks {
         query.query(parameters)?
     } else {
@@ -844,7 +1029,8 @@ fn source_entries(
             chapter,
             allowed_json,
             limit,
-            board::FORMAT
+            board::FORMAT,
+            offset
         ])?
     };
     let mut results = Vec::new();
@@ -1017,7 +1203,14 @@ mod tests {
         let (results, total) = source_entries(&store, &allowed, "", &[], None, true, 60)?;
         assert_eq!(total, 206);
         assert_eq!(results.len(), 60);
+        let mut ids: Vec<_> = results.into_iter().map(|v|v.target).collect();
+        for offset in [60,120,180] {
+            let (next, count) = page_entries(&store,&allowed,"",&[],None,true,60,offset)?;
+            assert_eq!(count,206);
+            ids.extend(next.into_iter().map(|v|v.target));
+        }
         let (results, _) = source_entries(&store, &allowed, "", &[], None, true, 240)?;
+        assert!(ids.iter().eq(results.iter().map(|v|&v.target)));
         assert!(
             matches!(results.last().map(|entry| &entry.target),Some(Target::Mark(id)) if *id==source.id)
         );

@@ -117,7 +117,7 @@ fn choose_items(
         .collect();
     let folded = if existing.is_empty() || minimum == 0 {
         rows.iter()
-            .filter(|row| row.depth > 0 && row.expandable)
+            .filter(|row| row.expandable && (minimum == 0 || row.depth > 0))
             .map(|row| row.id)
             .collect()
     } else {
@@ -304,4 +304,18 @@ impl Picker {
         button.setTag(id as isize);
         button
     }
+}
+
+pub fn choose_backlinks(m: objc2::MainThreadMarker, s: &crate::store::Store, owner: crate::backlinks::Owner) -> crate::store::Result<bool> {
+    let all = s.questions()?;
+    if all.is_empty() {
+        return Err("请先写下一个问题。".into());
+    }
+    let Some(picked) =
+        choose_links(m, &crate::questions::tree(&all), &owner.linked(s)?)
+    else {
+        return Ok(false);
+    };
+    owner.replace(s, &picked)?;
+    Ok(true)
 }

@@ -23,7 +23,10 @@ pub fn catalog(store: &Store) -> Result<Value> {
         .into_iter()
         .map(|f| json!({"id": f.id, "name": f.name}))
         .collect::<Vec<_>>();
-    Ok(json!({"books": books, "folders": folders}))
+    let recent = crate::last_reading::load(store.root())
+        .filter(|id| books.iter().any(|b| b["id"] == id.as_str()));
+    let pending = store.process_draft()?.map(|d| d.source);
+    Ok(json!({"books": books, "folders": folders, "recent": recent, "pending": pending}))
 }
 
 pub fn book(store: &Store, id: &str) -> Result<Book> {
@@ -48,6 +51,7 @@ pub fn location_path(store: &Store, id: &str, format: BookFormat) -> Result<Path
 pub fn open_book(store: &Store, id: &str) -> Result<Value> {
     let record = book(store, id)?;
     let mut result = book_json(&record);
+    result["active_board"] = json!(crate::reading_boards::active(&store.db,id)?);
     match record.format {
         BookFormat::Epub => {
             let path = location_path(store, id, BookFormat::Epub)?;
@@ -78,24 +82,37 @@ fn mark_json(mark: Mark, note: Option<(String, i64)>) -> Value {
 }
 
 pub fn annotations(store: &Store, id: &str, page: usize) -> Result<Value> {
-    book(store, id)?;
-    let mut output = Vec::new();
-    for mark in store.page_highlights(id, page)? {
-        let note = if let Some(note) = store.process_note(mark.id)? {
-            Some((note.body, note.updated_at))
-        } else {
-            store
-                .zotero_annotation(mark.id)?
-                .map(|note| (note.comment, 0))
-                .filter(|note| !note.0.is_empty())
-        };
-        output.push(mark_json(mark, note));
-    }
+    // Select only this page. A join against the union view of all process
+    // notes can materialize the entire library for every page turn.
+    let mut statement=store.db.prepare_cached(
+        "SELECT m.id,m.page,m.start,m.length,m.quote,m.rectangles,m.book_id,m.color,
+                p.body, CASE WHEN TRIM(z.comment)<>'' THEN z.comment END
+         FROM marks m
+         JOIN books b ON b.id=m.book_id AND b.plugin_archived_at IS NULL
+         LEFT JOIN process_note_sources s ON s.mark_id=m.id
+         LEFT JOIN process_notes p ON p.mark_id=COALESCE(s.note_id,m.id)
+         LEFT JOIN zotero_annotations z ON z.mark_id=m.id
+         WHERE m.book_id=?1 AND m.page=?2 AND m.plugin_archived_at IS NULL
+           AND (m.kind=0 OR p.mark_id IS NOT NULL OR TRIM(z.comment)<>'')
+         ORDER BY m.id")?;
+    let rows=statement.query_map(rusqlite::params![id,page],|row|{
+        let mark=Store::mark_row(row)?;
+        let process:Option<String>=row.get(8)?;
+        let external:Option<String>=row.get(9)?;
+        let mut result=mark_json(mark,None);
+        result["external"]=json!(process.is_none() && external.is_some());
+        result["note"]=json!(process.or(external));
+        Ok(result)
+    })?;
+    let output=rows.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!(output))
 }
 
 pub fn chapter(path: &Path, index: usize) -> Result<Value> {
-    let chapter = Publication::open(path)?.chapter(index)?;
+    let chapter=match Publication::open(path)?.chapter(index){
+        Err(e) if e.is::<crate::epub::EmptySection>()=>return Ok(json!({"empty":true})),
+        result=>result?,
+    };
     let images = chapter
         .illustrations
         .iter()
@@ -224,6 +241,7 @@ pub fn card_list(store: &Store, text: String) -> Result<Value> {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Change {
+    RememberBook { book: String },
     Position {
         book: String,
         page: usize,
@@ -250,6 +268,7 @@ pub enum Change {
         anchor: Anchor,
         color: usize,
     },
+    DismissDraft { draft: NoteDraft },
     ProcessDraft {
         draft: NoteDraft,
     },
@@ -257,6 +276,7 @@ pub enum Change {
         draft: NoteDraft,
         question: Option<i64>,
     },
+    SelectBoard { book: String, id: Option<i64> },
     NewNote {
         book: String,
     },
@@ -319,8 +339,28 @@ pub enum Change {
     ReadLetter,
 }
 
+// Older desktop libraries have one autosaved process draft. Never let the
+// second pane, a stale dialog, or another book silently claim that slot.
+fn guard_pending(store: &Store, next: &NoteDraft) -> Result<()> {
+    if let Some(active) = store.process_draft()? {
+        let same = active.source == next.source && active.anchor == next.anchor
+            && active.mark_id == next.mark_id && active.continuous_passage == next.continuous_passage
+            && active.extra.len() == next.extra.len()
+            && active.extra.iter().zip(&next.extra)
+                .all(|(a,b)| a.book == b.book && a.anchor == b.anchor);
+        if !same {
+            return Err("还有一份未完成的过程笔记，请先回到书库继续。".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn change(store: &mut Store, request: Change) -> Result<Value> {
     match request {
+        Change::RememberBook { book: id } => {
+            book(store, &id)?;
+            crate::last_reading::save(store.root(), &id)?;
+        }
         Change::Position {
             book: id,
             page,
@@ -364,8 +404,33 @@ pub fn change(store: &mut Store, request: Change) -> Result<Value> {
             let mark = store.add_mark(&book, crate::store::MarkKind::Highlight, anchor)?;
             return Ok(mark_json(mark, None));
         }
-        Change::ProcessDraft { draft } => store.save_process_draft(&draft)?,
-        Change::ProcessCommit { draft, question } => {
+        Change::DismissDraft { draft } => {
+            let Some(current) = store.process_draft()? else {return Ok(Value::Null)};
+            if serde_json::to_value(&current)? != serde_json::to_value(&draft)? {
+                return Err("草稿已变化，请重新打开后核对。".into());
+            }
+            store.discard_process_draft()?;
+        }
+        Change::ProcessDraft { draft } => {
+            guard_pending(store, &draft)?;
+            store.save_process_draft(&draft)?;
+        }
+        Change::ProcessCommit { mut draft, question } => {
+            guard_pending(store, &draft)?;
+            if let Some(mark_id) = draft.mark_id {
+                let anchor = store.reading_mark(mark_id)?.ok_or("这条批注的原文不存在。")?;
+                if anchor.book_id != draft.source || anchor.anchor != draft.anchor {
+                    return Err("原文位置已变化，请重新打开批注。".into());
+                }
+                // The second book's marker only points to the shared process note.
+                let root = store.process_note_root(mark_id)?;
+                if root != mark_id {
+                    let primary = store.reading_mark(root)?.ok_or("共同批注的第一处原文不存在。")?;
+                    draft.mark_id = Some(root);
+                    draft.source = primary.book_id;
+                    draft.anchor = primary.anchor;
+                }
+            }
             check_anchor(store, &draft.source, &draft.anchor)?;
             for extra in &draft.extra {
                 check_anchor(store, &extra.book, &extra.anchor)?;
@@ -379,6 +444,7 @@ pub fn change(store: &mut Store, request: Change) -> Result<Value> {
             }
             return Ok(json!(id));
         }
+        Change::SelectBoard { book, id } => store.select_reading_board(&book,id)?,
         Change::NewNote { book } => return Ok(json!(store.blank_reading_board(&book)?)),
         Change::SaveNote {
             book,
@@ -391,7 +457,7 @@ pub fn change(store: &mut Store, request: Change) -> Result<Value> {
             store.save_reading_note_draft(&book, id, &title, &body)?;
             if commit {
                 store.select_reading_board(&book, id)?;
-                store.save_board(&book, &body)?;
+                store.commit_board(&book, None, &body)?;
             }
         }
         Change::Cite {

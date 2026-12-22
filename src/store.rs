@@ -82,6 +82,8 @@ pub struct Board {
 pub struct Store {
     pub(crate) db: Connection,
     root: PathBuf,
+    #[cfg(target_os = "macos")]
+    page_cache: std::cell::OnceCell<Connection>,
 }
 
 pub(crate) fn clock_ms() -> i64 {
@@ -280,6 +282,8 @@ impl Store {
         Ok(Self {
             db,
             root: root.to_owned(),
+            #[cfg(target_os = "macos")]
+            page_cache: Default::default(),
         })
     }
 
@@ -316,6 +320,8 @@ impl Store {
         Ok(Self {
             db,
             root: root.to_owned(),
+            #[cfg(target_os = "macos")]
+            page_cache: Default::default(),
         })
     }
 
@@ -514,8 +520,21 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(any(test, not(target_os = "macos")))]
     pub fn save_board(&mut self, book: &str, body: &str) -> Result<()> {
+        self.commit_board(book, None, body)
+    }
+    pub fn commit_board(&mut self, book: &str, title: Option<&str>, body: &str) -> Result<()> {
         let tx = self.db.transaction()?;
+        if let Some(title) = title {
+            if !tx
+                .prepare_cached("SELECT 1 FROM books WHERE id=?1 AND plugin_archived_at IS NULL")?
+                .exists([book])?
+            {
+                return Err("本书已归档或不存在。".into());
+            }
+            Self::write_board_title(&tx, book, title)?;
+        }
         if let Some(id) = crate::reading_boards::active(&tx, book)? {
             crate::reading_boards::commit(&tx, id, body)?;
             tx.commit()?;
@@ -674,6 +693,26 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Fetch complete bodies for the open column in one query per visible page.
+    /// Both ends of an EPUB screen interval are inclusive. Include a passage
+    /// crossing a page boundary on either page, but only once per spread.
+    #[cfg(target_os = "macos")]
+    pub fn column_notes(&self, book: &str, page: usize, bounds: Option<(usize,usize)>) -> Result<Vec<(Mark, String)>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT m.id,m.page,m.start,m.length,m.quote,m.rectangles,m.book_id,m.color,COALESCE(p.body,z.comment)
+             FROM marks m LEFT JOIN process_note_at_mark p ON p.mark_id=m.id
+             LEFT JOIN zotero_annotations z ON z.mark_id=m.id
+             WHERE m.book_id=?1 AND m.page=?2 AND m.plugin_archived_at IS NULL
+             AND (p.mark_id IS NOT NULL OR trim(z.comment)<>'')
+             AND (?3 IS NULL OR (m.start<=?4 AND m.start+max(m.length,1)>?3))
+             ORDER BY m.start,m.id",
+        )?;
+        let rows = query.query_map(params![book,page,bounds.map(|b| b.0),bounds.map(|b| b.1)], |row| {
+            Ok((Self::mark_row(row)?, row.get(8)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn margin_notes(&self, book: &str, page: usize) -> Result<Vec<(Mark, String)>> {
         let mut query = self.db.prepare_cached(
             "SELECT m.id,m.page,m.start,m.length,m.quote,m.rectangles,m.book_id,m.color,
@@ -713,7 +752,49 @@ impl Store {
         Ok(query.query_row([id], Self::mark_row).optional()?)
     }
 
+    // Retain original OCR rows for older profiles and backups. New derived
+    // pages never dirty the authoritative database or the cloud snapshot.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn page_cache(&self, write: bool) -> Result<Option<&Connection>> {
+        if let Some(cache) = self.page_cache.get() { return Ok(Some(cache)); }
+        let file = self.root.canonicalize()?.join(".wenjian-ocr-v1.sqlite3");
+        match file.symlink_metadata() {
+            Ok(meta) if !meta.is_file() => return Err("识别缓存路径无效。".into()),
+            Ok(_) => (),
+            Err(e) if e.kind()==io::ErrorKind::NotFound => {
+                if !write {return Ok(None)}
+                if let Err(e) = crate::portable_fs::private_file(&file)
+                    && e.kind()!=io::ErrorKind::AlreadyExists {
+                    return Err(e.into());
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        use rusqlite::OpenFlags as F;
+        let read_only = self.db.is_readonly(rusqlite::MAIN_DB)?;
+        let mode = if read_only {F::SQLITE_OPEN_READ_ONLY} else {F::SQLITE_OPEN_READ_WRITE};
+        let cache=Connection::open_with_flags(file, mode | F::SQLITE_OPEN_NOFOLLOW)?;
+        cache.busy_timeout(Duration::from_millis(80))?;
+        if !read_only {
+            cache.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+                CREATE TABLE IF NOT EXISTS ocr_pages(
+                book_id TEXT NOT NULL, page INTEGER NOT NULL CHECK(page>=0),
+                revision INTEGER NOT NULL, content TEXT NOT NULL,
+                PRIMARY KEY(book_id,page)) WITHOUT ROWID;")?;
+        }
+        let _ = self.page_cache.set(cache);
+        Ok(self.page_cache.get())
+    }
+
     pub fn cached_ocr(&self, book: &str, page: usize) -> Result<Option<OcrPage>> {
+        #[cfg(target_os = "macos")]
+        if let Some(page) = self.corrected_page(book,page)? { return Ok(Some(page)); }
+        #[cfg(target_os = "macos")]
+        if let Ok(Some(db))=self.page_cache(false)
+            && let Ok(Some(ocr))=Self::read_cached_ocr(db,book,page)
+            && ocr.revision==CACHE_REVISION {
+            return Ok(Some(ocr));
+        }
         Self::read_cached_ocr(&self.db, book, page)
     }
 
@@ -750,7 +831,11 @@ impl Store {
         if content.len() > 4 * 1024 * 1024 {
             return Err("这一页识别结果超出存储范围。".into());
         }
-        self.db.execute(
+        #[cfg(target_os = "macos")]
+        let db = self.page_cache(true)?.ok_or("无法打开本机识别缓存。")?;
+        #[cfg(not(target_os = "macos"))]
+        let db = &self.db;
+        db.execute(
             "INSERT INTO ocr_pages(book_id,page,revision,content) VALUES (?1,?2,?3,?4)
              ON CONFLICT(book_id,page) DO UPDATE SET revision=excluded.revision, content=excluded.content
              WHERE ?5 OR ocr_pages.revision!=excluded.revision",
@@ -759,7 +844,7 @@ impl Store {
         Ok(())
     }
 
-    fn mark_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mark> {
+    pub(crate) fn mark_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mark> {
         let json = row.get::<_, Option<String>>(5)?;
         let rects = json
             .as_deref()
@@ -1037,4 +1122,44 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn following_notes_only_include_visible_utf16_ranges() -> Result<()> {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let mut store = Store::open(&root)?;
+    let id = store.import_book(Path::new("tests/fixtures/reading.epub"))?;
+    let text = "长批注".repeat(120);
+    for (start,len,body) in [(0,10,"before"),(9,2,"overlap"),(19,1,text.as_str()),(20,1,"after")] {
+        store.create_process_note(&id, Anchor{page:0,start,len,quote:"引用".into(),rects:vec![]},body)?;
+    }
+    let notes = store.column_notes(&id,0,Some((10,19)))?;
+    assert_eq!(notes.len(),2);
+    assert_eq!(notes[0].1,"overlap");
+    assert_eq!(notes[1].1,text);
+    assert_eq!(store.column_notes(&id,0,None)?.len(),4);
+    drop(store);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(all(test, target_os="macos"))]
+#[test]
+fn separate_ocr_cache_does_not_change_snapshot_or_hide_legacy_data() -> Result<()> {
+    let root=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store=Store::open(&root)?;
+    let id=store.import_book(Path::new("tests/fixtures/reading.pdf"))?;
+    let page=OcrPage{revision:CACHE_REVISION,lines:vec![]};
+    store.db.execute("INSERT INTO ocr_pages VALUES(?1,0,?2,?3)", params![id,CACHE_REVISION,serde_json::to_string(&page)?])?;
+    let before=store.db.total_changes();
+    store.cache_ocr(&id,1,&page)?;
+    assert_eq!(store.db.total_changes(),before);
+    let reader=Store::open_existing_read_only(&root)?;
+    assert!(reader.cached_ocr(&id,0)?.is_some());
+    assert!(reader.cached_ocr(&id,1)?.is_some());
+    assert!(Store::read_cached_ocr(&reader.db,&id,1)?.is_none());
+    drop(reader); drop(store);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }

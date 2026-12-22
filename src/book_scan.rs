@@ -218,13 +218,16 @@ fn scan(
     send(Event::Progress(progress))?;
     let mut candidates = Vec::new();
     let has_cache = |page| -> rusqlite::Result<bool> {
-        store
-            .db
-            .prepare_cached("SELECT 1 FROM ocr_pages WHERE book_id=?1 AND page=?2 AND revision=?3")?
+        let sql="SELECT 1 FROM ocr_pages WHERE book_id=?1 AND page=?2 AND revision=?3";
+        if let Ok(Some(cache)) = store.page_cache(false)
+            && cache.prepare_cached(sql)?.exists(rusqlite::params![request.book,page,CACHE_REVISION])? {
+            return Ok(true);
+        }
+        store.db.prepare_cached(sql)?
             .exists(rusqlite::params![request.book, page, CACHE_REVISION])
     };
     for index in 0..pages {
-        let already_read = has_cache(index)?;
+        let already_read = has_cache(index)? || store.has_corrections(&request.book,index)?;
         let is_scanned = !already_read
             && autoreleasepool(|_| {
                 unsafe { pdf.pageAtIndex(index) }.is_some_and(|page| {

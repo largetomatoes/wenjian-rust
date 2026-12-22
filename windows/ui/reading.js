@@ -1,3 +1,4 @@
+import {activeSection,openContents,pageIndex} from "./navigation.js";
 const FORMAT = "\u001ewenjian-board-v1\n";
 const token = index => `【摘录${index + 1}】`;
 const quotePattern = /【摘录(\d+)】/g;
@@ -40,8 +41,10 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
   let book, viewport, canvas, folio, chapterMenu, pageInput, frame, board, boardSave, selected, annotationRail;
   let stage, positionSave, screenSize, marks = [], chapter, titleBar, pdf, textLeaf, wheelAt=0;
   let page=0, columns=1, spread=0, total=1, offset=0, pitch=1, generation=0;
-  let gridNodes=[], pdfLeaves=[], textLayerTasks=[], pdfTask, resize, pdfZoom=1, lastResize="", layerNumber=0;
+  let gridNodes=[], pdfLeaves=[], continuous=null, pdfTask, resize, pdfZoom=1, lastResize="", layerNumber=0;
   let boardId=null, currentCitations=[], editor, noteTitle, stickyProcess=false, processSave;
+  let pageMap=null, section=-1, folds=new Set(), pageMode="auto", typeSize=18;
+  let resizeFrame, marginFrame, wires, readerScale, turnQueue=Promise.resolve(), boardGeneration=0;
   let activeColor=[0,0], palette=[], nativeOcr=false;
   const recognizedPages=new Map();
   let dragged=null, markTools, selectionTimer, selectionEvents, shelf, companion=null, rendering=Promise.resolve();
@@ -57,7 +60,24 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     return `#${value}76`;
   };
 
+  // Keep a citation response attached to its original note. Navigation waits
+  // for in-flight edits, and the previous saver survives a failed switch.
+  let boardTask=Promise.resolve();
+  function boardAction(action){
+    const owner=book;
+    const next=boardTask.then(async()=>{
+      if(!owner || book!==owner)return;
+      const surface=board;
+      surface.inert=true;
+      try{return await action();}
+      finally{surface.inert=false;}
+    });
+    boardTask=next.catch(()=>{});
+    return next;
+  }
+
   async function flush() {
+    await boardTask;
     await positionSave?.flush();
     await boardSave?.flush();
     await processSave?.flush();
@@ -69,15 +89,17 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     await flush();
     await companion?.close();
     companion=null;
-    generation++;
+    generation++;layerNumber++;boardGeneration++;
+    cancelAnimationFrame(resizeFrame);cancelAnimationFrame(marginFrame);
+    pageMap=null;section=-1;folds.clear();dragged=null;
+    turnQueue=Promise.resolve();
     clearTimeout(selectionTimer);
     selectionEvents?.abort();
     resize?.disconnect();
     boardSave?.close(); positionSave?.close(); processSave?.close();
     boardSave=positionSave=processSave=null;
-    for (const task of textLayerTasks) task.cancel?.();
-    textLayerTasks=[];
-    for (const layer of pdfLeaves) layer.renderTask?.cancel();
+    continuous=null;
+    for(const leaf of pdfLeaves)releaseLeaf(leaf);
     if(pdfTask) await pdfTask.destroy().catch(()=>{});
     pdfTask=pdf=book=chapter=selected=editor=null;
     boardId=null;
@@ -91,6 +113,14 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     const [data, catalog]=await Promise.all([api(`api/book/${id}`),api("api/catalog")]);
     if(openAt!==generation)return;
     book=data;
+    boardId=book.active_board??null;
+    const isEpub=book.format==="epub";
+    if(isEpub){
+      void api("api/pages/"+id).then(data=>{
+        if(openAt!==generation)return;
+        pageMap=pageIndex(data);if(chapter)updateFolio();
+      }).catch(()=>{if(openAt===generation && pageInput)pageInput.title="整书页码不可用，可按本章页码跳转";});
+    }
     pdfZoom=1;
     spread=0;page=0;offset=0;selected=null;lastResize="";stickyProcess=false;
     const closeReading=button("退出阅读",onExit,"soft");
@@ -117,19 +147,30 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
         const target=Number(value)-1;
         if(!Number.isInteger(target)||target<0||target>=pdf.numPages)throw Error("页码超出这本书的范围。");
         await go(target,0);
+      } else if(pageMap){
+        const at=pageMap.target(value,page,offset);
+        await go(at.chapter,at.offset);
       } else {
         const number=Number(value)-1;
         if(!Number.isInteger(number)||number<0||number>=total)throw Error("请输入本章范围内的页码。");
         await revealSpread(Math.floor(number/columns)*columns,true);
       }
-      pageInput.blur();
+      pageInput.blur();updateFolio();
     });
     const totalLabel=el("span",{class:"page-total",id:"page-total"});
-    chapterMenu=el("select",{"aria-label":"目录",id:"chapter-list"});
-    chapterMenu.onchange=safe(async()=>{
-      const toc=book.toc[Number(chapterMenu.value)];
-      if(toc) await go(toc.page,0,toc.fragment);
-    });
+    chapterMenu=button("目录",()=>openContents({entries:book.toc,index:section,folds,
+      choose:item=>go(item.page,0,item.fragment).catch(error=>tell(error.message,true)),dialog,el,button}),"toc-button");
+    chapterMenu.id="chapter-list";
+    chapterMenu.setAttribute("aria-label","目录");
+    const mode=el("select",{"aria-label":"页面布局"},[["auto","自动"],["single","单页"],["double","双页"]].map(
+      ([value,title])=>el("option",{value},title)));
+    if(!isEpub)mode.append(el("option",{value:"continuous"},"连续"));
+    else if(pageMode==="continuous")pageMode="auto";
+    mode.value=pageMode;
+    mode.onchange=safe(async()=>{pageMode=mode.value;await rerender(true);});
+    readerScale=el("select",{"aria-label":"正文字号"},[15,16,17,18,19,20,22,24,26,28].map(n=>el("option",{value:n},n+" 字号")));
+    readerScale.value=String(typeSize);
+    readerScale.onchange=safe(async()=>{typeSize=Number(readerScale.value);await rerender(true);});
     const addChapter=button("+ 章节",()=>chapterDialog(),"quiet");
     const zoom=el("select",{"aria-label":"PDF 缩放"},
       [[.85,"85%"],[1,"适合宽度"],[1.2,"120%"],[1.5,"150%"]].map(([v,t])=>el("option",{value:v},t)));
@@ -140,7 +181,11 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     canvas=el("div",{class:"reader-sheet"});
     viewport=el("div",{class:"reader-viewport",tabindex:"0","aria-label":"书页"},canvas);
     markTools=el("div",{class:"selection-tools",hidden:true});
-    stage=el("div",{class:"reader-stage"},viewport,annotationRail,markTools);
+    wires=document.createElementNS("http://www.w3.org/2000/svg","svg");
+    wires.setAttribute("class","note-lines");wires.setAttribute("aria-hidden","true");
+    stage=el("div",{class:"reader-stage"},viewport,annotationRail,wires,markTools);
+    annotationRail.onscroll=queueWires;
+    viewport.onscroll=scheduleScroll;
     const arrows=el("div",{class:"page-arrows"},
       button("‹",()=>turn(-1),"page-edge prev"),
       button("›",()=>turn(1),"page-edge next"));
@@ -148,7 +193,7 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     arrows.children[1].setAttribute("aria-label","页边下一页");
     stage.append(arrows);
     const bar=el("div",{class:"reader-nav"},previous,pageInput,totalLabel,next,chapterMenu,
-      book.format==="pdf"?addChapter:null,book.format==="pdf"?zoom:null);
+      mode,isEpub?readerScale:zoom,isEpub?null:addChapter);
     const phone=document.body.classList.contains("mobile-app") && matchMedia("(max-width:720px)").matches;
     shelf=el("aside",{class:"reading-shelf",hidden:secondary||phone});
     fold.setAttribute("aria-expanded",String(!shelf.hidden));
@@ -209,6 +254,7 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
         event.dataTransfer.effectAllowed="copy";
       }
     });
+    viewport.addEventListener("dragend",()=>{dragged=null;});
     if(book.format==="pdf"){
       const pdfjs=await import("./pdf/build/pdf.mjs");
       if(openAt!==generation)return;
@@ -221,11 +267,18 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
       book.pdfjs=pdfjs;
     }
     await go(anchor?.page??forcePage??book.page,anchor?.start??book.offset);
-    if(anchor && book?.format==="epub")locateQuote(anchor);
+    if(openAt!==generation||!book)return;
+    if(!secondary)await change("remember_book",{book:id}).catch(()=>tell("暂时无法记住最近阅读的书籍。"));
+    if(openAt!==generation||!book)return;
+    if(anchor && book.format==="epub")locateQuote(anchor);
     const owner=book?.id;
-    resize=new ResizeObserver(()=>{if(book?.id===owner)void rerender(false).catch(error=>tell(error.message,true));});
+    resize=new ResizeObserver(()=>{
+      cancelAnimationFrame(resizeFrame);
+      resizeFrame=requestAnimationFrame(()=>{if(book?.id===owner)void rerender(false).catch(error=>tell(error.message,true));});
+    });
     resize.observe(viewport);
     viewport.focus({preventScroll:true});
+    if(isEpub)document.fonts.ready.then(()=>{if(openAt===generation&&chapter)void rerender(true).catch(e=>tell(e.message,true));});
   }
 
   function buildShelf(catalog){
@@ -267,34 +320,52 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
   const dialogClose=()=>document.querySelector("dialog").close();
 
   function initToc(){
-    const entries=(book.toc||[]).map((item,index)=>el("option",{value:index},`${"　".repeat(item.depth||0)}${item.title}`));
-    chapterMenu.replaceChildren(el("option",{value:""},"目录"),...entries);
+    const entries=book.toc||[];
+    section=activeSection(entries,page,chapter?.fragments,offset);
     chapterMenu.disabled=!entries.length;
-    let match=-1;
-    for(const [index,entry] of (book.toc||[]).entries())if(entry.page<=page)match=index;
-    chapterMenu.value=match<0?"":String(match);
+    chapterMenu.textContent=entries[section]?.title||"目录";
+    chapterMenu.title=chapterMenu.textContent;
   }
 
   async function go(index, anchor=0, fragment, last=false) {
     if(!book)return;
     const owner=book.id;
-    const run=++layerNumber;
+    const run=continuous&&book.format==="pdf"?layerNumber:++layerNumber;
     hideSelection();
     if(book.format==="epub") {
-      const requested=Math.max(0,Math.min(book.entries-1,index));
+      let requested=Math.max(0,Math.min(book.entries-1,index));
       const id=book.id;
-      if(!chapter||page!==requested) {
-        const [chapterData,allMarks]=await Promise.all([api(chapterPath(id,requested)),api(`api/marks/${id}/${requested}`)]);
+      let skipped=0;
+      while(!chapter||page!==requested) {
+        if(++skipped>32)throw Error("连续空白章节过多，请用目录选择正文。");
+        const chapterData=await api(chapterPath(id,requested));
+        if(run!==layerNumber||book?.id!==id)return;
+        if(chapterData.empty){
+          requested+=last?-1:1;
+          if(requested<0||requested>=book.entries){
+            if(chapter)return;
+            if(!last)return go(index-1,0,null,true);
+            throw Error("此书没有可显示的页面。");
+          }
+          fragment=null;anchor=0;continue;
+        }
+        const allMarks=await api("api/marks/"+id+"/"+requested);
         if(run!==layerNumber||book?.id!==id)return;
         chapter=chapterData; marks=allMarks; page=requested;
         setEpubText();
       }
-      offset=last?chapter.text.length:Math.min(chapter.text.length,chapter.fragments[fragment]??anchor);
+      offset=last?Math.max(0,chapter.text.length-1):Math.max(0,Math.min(chapter.text.length,chapter.fragments?.[fragment]??anchor));
+      if(offset>0 && /[\uDC00-\uDFFF]/.test(chapter.text[offset]||""))offset--;
       layoutEpub(offset);
     } else {
       page=Math.max(0,Math.min(pdf.numPages-1,index));
       offset=0;
-      await layoutPdf();
+      if(continuous && pageMode==="continuous"){
+        continuous.layer=layerNumber;
+        viewport.scrollTop=continuous.rows[page].offsetTop;
+        continuous.first=-1;
+        await refreshWindow(continuous);
+      }else await layoutPdf();
       if(book?.id!==owner)return;
     }
     initToc();
@@ -334,7 +405,7 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
       if(image||note){
         const item=image||note;
         const piece=el("span",{data:{offset:start},class:image?"book-illustration":"epub-footnote"});
-        if(image)piece.append(el("img",{src:`image/${book.id}/${page}/${image.id}`,alt:image.label,draggable:"false"}));
+        if(image)piece.append(el("img",{onload:()=>{if(piece.isConnected)void rerender(true).catch(e=>tell(e.message,true));},src:`image/${book.id}/${page}/${image.id}`,alt:image.label,draggable:"false"}));
         else {piece.textContent="⁕";piece.title=note.text;}
         textLeaf.append(piece);
         gridNodes.push({start,end:start+item.len,element:piece,node:null});
@@ -352,20 +423,28 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
 
   function computeColumns() {
     const width=viewport.clientWidth;
-    const threshold=document.body.classList.contains("mobile-app")?850:965;
+    if(pageMode==="single")return 1;
+    if(pageMode==="double")return width>=600?2:1;
+    const threshold=document.body.classList.contains("mobile-app")?800:940;
     return width >= threshold ? 2 : 1;
   }
 
   function layoutEpub(at, animate=false) {
     viewport.classList.remove("pdf-mode");
     canvas.className="reader-sheet epub-sheet";
-    const width=Math.max(260,viewport.clientWidth-62);
-    const height=Math.max(175,viewport.clientHeight-20);
+    if(!viewport.clientWidth||!viewport.clientHeight)return;
+    const width=Math.max(110,viewport.clientWidth-(viewport.clientWidth<550?10:42));
+    const height=Math.max(86,viewport.clientHeight-20);
+    textLeaf.style.fontSize=typeSize+"px";
+    textLeaf.getAnimations().forEach(animation=>animation.cancel());
+    canvas.scrollLeft=0;viewport.scrollLeft=0;
     const imageOnly=chapter.images.length===1&&chapter.text.replace(/〔图片[^〕]*〕/g,"").trim()==="";
     columns=imageOnly?1:computeColumns();
     const sheetWidth=Math.min(width,columns===2?1160:680);
     const leafWidth=Math.floor(sheetWidth/columns);
-    const margin=Math.max(25,Math.round(leafWidth*.10));
+    const margin=Math.max(10,Math.round(leafWidth*(leafWidth<420?.065:.092)));
+    const inset=Math.max(5,Math.min(32,Math.floor(height*.055)));
+    canvas.style.paddingBlock=inset+"px";
     const textWidth=Math.max(80,leafWidth-margin*2);
     const gap=margin*2;
     pitch=textWidth+gap;
@@ -375,10 +454,14 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     canvas.classList.toggle("spread",columns===2);
     textLeaf.style.setProperty("--leaf-width",`${textWidth}px`);
     textLeaf.style.setProperty("--leaf-gap",`${gap}px`);
-    textLeaf.style.setProperty("--leaf-height",`${Math.max(110,height-70)}px`);
+    textLeaf.style.setProperty("--leaf-height",`${Math.max(48,height-2*inset)}px`);
     screenSize=textWidth*columns+gap*(columns-1);
     textLeaf.parentNode.style.setProperty("--text-width",`${screenSize}px`);
-    total=Math.max(1,Math.round((textLeaf.scrollWidth+gap)/pitch));
+    const measured=Math.max(1,Math.ceil((textLeaf.scrollWidth-textWidth-1)/pitch)+1);
+    total=measured;
+    // WebKit may include a trailing empty column after the last block.
+    const lastNode=gridNodes.at(-1);
+    if(lastNode && measured>1)total=Math.min(measured,columnForOffset(Math.max(0,lastNode.end-1))+1);
     const end=Math.min(at,Math.max(0,chapter.text.length-1));
     const column=columnForOffset(end);
     spread=Math.floor(column/columns)*columns;
@@ -418,6 +501,7 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
 
   function moveSheet(animate){
     const transforms=`translate3d(${-spread*pitch}px,0,0)`;
+    textLeaf.getAnimations().forEach(animation=>animation.cancel());
     const was=textLeaf.style.transform;
     textLeaf.style.transform=transforms;
     if(animate&&!prefersReducedMotion.matches&&was&&Math.abs(spread)<=total)
@@ -433,7 +517,13 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     renderMargin();
   }
 
-  async function turn(step) {
+  function turn(step){
+    const current=generation;
+    const task=turnQueue.then(()=>{if(current===generation)return performTurn(step);});
+    turnQueue=task.catch(()=>{});
+    return task;
+  }
+  async function performTurn(step) {
     if(!book)return;
     hideSelection();
     if(book.format==="epub") {
@@ -447,16 +537,30 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
   }
 
   function updateFolio(){
+    if(!book)return;
+    initToc();
     const visible=book.format==="epub"?Math.min(total,spread+columns):Math.min(pdf.numPages,page+columns);
-    const first=book.format==="epub"?spread+1:pdfLeaves[0]?.index+1||page+1;
+    const first=book.format==="epub"?spread+1:(continuous?page+1:pdfLeaves[0]?.index+1||page+1);
     const count=book.format==="epub"?total:pdf.numPages;
     if(document.activeElement!==pageInput)pageInput.value=String(first);
     frame.querySelector("#page-total").textContent=`/ ${count}`;
     if(book.format==="epub"){
       const printed=chapter.pageBreaks.filter(([,at])=>at<=offset).at(-1)?.[0];
       const percentage=Math.floor(((page+(total>1?spread/total:0))/book.entries)*100);
-      const section=(book.toc||[]).filter(x=>x.page<=page).at(-1)?.title;
-      folio.textContent=printed?`原书第 ${printed} 页`:`${section||"EPUB"} · ${first===visible?first:`${first}–${visible}`} / ${count} · 约 ${percentage}%`;
+      if(pageMap){
+        const label=pageMap.at(page,offset);
+        if(document.activeElement!==pageInput)pageInput.value=label;
+        pageInput.inputMode=pageMap.printed?"text":"numeric";
+        pageInput.title=pageMap.printed?"输入原书页码":"输入全书估算页码";
+        frame.querySelector("#page-total").textContent="/ "+pageMap.total;
+        const end=visible>=total?chapter.text.length-1:offsetOfColumn(visible)-1;
+        const right=pageMap.at(page,Math.max(offset,end));
+        const range=label&&label!==right?label+"–"+right:label;
+        folio.textContent=(book.toc?.[section]?.title||"EPUB")+"　·　"+(range?(pageMap.printed?"原书第 ":"约第 ")+range+" 页":"卷首");
+        return;
+      }
+      const title=book.toc?.[section]?.title;
+      folio.textContent=printed?`原书第 ${printed} 页`:`${title||"EPUB"} · ${first===visible?first:`${first}–${visible}`} / ${count} · 约 ${percentage}%`;
     } else folio.textContent=`${first===visible?first:`${first}–${visible}`} / ${count}`;
   }
 
@@ -464,39 +568,129 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     if(!book||frame?.isConnected===false)return;
     const size=`${viewport.clientWidth}:${viewport.clientHeight}`;
     if(!force&&lastResize===size)return;
-    const id=book.id;
+    const id=book.id,owner=generation;
     rendering=rendering.catch(()=>{}).then(async()=>{
-      if(book?.id!==id)return;
+      if(book?.id!==id||owner!==generation)return;
       if(book.format==="epub"&&chapter){
         rememberSelection();layoutEpub(offset);updateFolio();renderMargin();
+        if(selected&&!markTools.hidden){
+          const range=getSelection();
+          if(range?.rangeCount && viewport.contains(range.anchorNode))showMarkTools(range.getRangeAt(0).getBoundingClientRect(),marks.find(m=>m.anchor.start===selected.start&&m.anchor.len===selected.len));
+          else markTools.hidden=true;
+        }
       } else if(pdf) {
-        await layoutPdf();updateFolio();renderMargin();
+        await layoutPdf(true);if(book&&generation===owner){updateFolio();renderMargin();}
       }
     });
     await rendering;
   }
 
-  async function layoutPdf(){
+  function releaseLeaf(leaf){
+    leaf.renderTask.cancel();
+    leaf.textTask.cancel();
+    leaf.paper.remove();
+    const bitmap=leaf.paper.querySelector("canvas");
+    leaf.renderTask.promise.catch(()=>{}).then(()=>{
+      if(bitmap)bitmap.width=bitmap.height=0;
+      leaf.source.cleanup();
+    });
+  }
+
+  function pdfPosition(){
+    const row=continuous?.rows[page];
+    if(!row||!row.offsetHeight)return 0;
+    return Math.max(0,Math.min(.99,(viewport.scrollTop-row.offsetTop)/row.offsetHeight));
+  }
+
+  function scheduleScroll(){
+    queueWires();
+    if(!continuous||continuous.frame)return;
+    const lane=continuous;
+    lane.frame=requestAnimationFrame(()=>{
+      lane.frame=0;
+      if(lane!==continuous || lane.layer!==layerNumber)return;
+      const {rows}=lane;
+      const here=viewport.scrollTop+Math.min(60,viewport.clientHeight*.2);
+      let lo=0,hi=rows.length;
+      while(lo<hi){
+        const mid=(lo+hi)>>>1;
+        if(rows[mid].offsetTop<=here)lo=mid+1;else hi=mid;
+      }
+      const current=Math.max(0,lo-1);
+      if(current!==page){
+        page=current;offset=0;positionSave?.touch();updateFolio();
+        markTools.hidden=true;selected=null;
+      }
+      void refreshWindow(lane).catch(error=>tell(error.message,true));
+    });
+  }
+  async function refreshWindow(lane){
+    if(lane!==continuous||lane.layer!==layerNumber)return;
+    const first=Math.max(0,page-1),last=Math.min(lane.rows.length-1,page+2);
+    if(lane.first===first&&lane.last===last)return;
+    lane.first=first;lane.last=last;
+    for(const item of pdfLeaves.filter(leaf=>leaf.index<first||leaf.index>last))releaseLeaf(item);
+    pdfLeaves=pdfLeaves.filter(leaf=>leaf.index>=first&&leaf.index<=last);
+    const wanted=[page,page+1,page-1,page+2].filter(index=>index>=first && index<=last);
+    for(const index of wanted){
+      if(lane!==continuous || lane.layer!==layerNumber || lane.first!==first || lane.last!==last)return;
+      if(lane.loading.has(index)||pdfLeaves.some(l=>l.index===index))continue;
+      lane.loading.add(index);
+      try{
+        await drawPdfPage(index,lane.width,lane.layer,lane);
+      }finally{lane.loading.delete(index);}
+    }
+    if(lane===continuous)renderMargin();
+  }
+
+  async function layoutPdf(preserve=false){
+    const saved=preserve?pdfPosition():0;
+    const previous=viewport.scrollLeft;
     const layer=++layerNumber;
-    for(const l of pdfLeaves)l.renderTask?.cancel();
-    for(const task of textLayerTasks)task.cancel?.();
-    textLayerTasks=[];
+    continuous=null;
+    for(const leaf of pdfLeaves)releaseLeaf(leaf);
     pdfLeaves=[];
     viewport.classList.add("pdf-mode");
-    canvas.className="reader-sheet pdf-sheets";
+    const flowing=pageMode==="continuous";
+    canvas.className="reader-sheet pdf-sheets"+(flowing?" scroll-pages":"");
     canvas.removeAttribute("style");
-    columns=computeColumns();
+    columns=flowing?1:computeColumns();
     const start=columns===2?page-page%2:page;
     const maxPage=Math.min(pdf.numPages,start+columns);
-    const width=Math.max(160,(viewport.clientWidth-72-(maxPage-start-1)*14)/Math.max(1,maxPage-start));
+    const width=Math.max(120,(viewport.clientWidth-(viewport.clientWidth<550?18:56)-(columns-1)*14)/columns);
     canvas.replaceChildren();
-    lastResize=`${viewport.clientWidth}:${viewport.clientHeight}`;
-    for(let index=start;index<maxPage;index++){
-      const source=await pdf.getPage(index+1);
+    lastResize=viewport.clientWidth+":"+viewport.clientHeight;
+    if(flowing){
+      const first=await pdf.getPage(page+1);
       if(layer!==layerNumber||!book)return;
+      const natural=first.getViewport({scale:1});
+      const height=natural.height*Math.min(width/natural.width,1.65)*pdfZoom;
+      const rows=[];
+      const batch=document.createDocumentFragment();
+      for(let i=0;i<pdf.numPages;i++){
+        const row=el("div",{class:"pdf-slot"});
+        row.style.height=height+"px";
+        batch.append(row);rows.push(row);
+      }
+      canvas.append(batch);
+      const lane=continuous={layer,rows,width,loading:new Set()};
+      viewport.scrollTop=rows[page].offsetTop+saved*height;
+      await refreshWindow(lane);
+    }else{
+      for(let index=start;index<maxPage;index++){
+        await drawPdfPage(index,width,layer,null);
+        if(layer!==layerNumber)return;
+      }
+    }
+    if(layer===layerNumber)viewport.scrollLeft=previous;
+  }
+
+  async function drawPdfPage(index,width,layer,lane){
+      const source=await pdf.getPage(index+1);
+      if(layer!==layerNumber||!book || (lane && (index<lane.first||index>lane.last)))return;
       const natural=source.getViewport({scale:1});
       const view=source.getViewport({scale:Math.min(width/natural.width,1.65)*pdfZoom});
-      const ratio=Math.max(1,Math.min(devicePixelRatio,2,Math.sqrt(7_000_000/(view.width*view.height))));
+      const ratio=Math.min(devicePixelRatio||1,2,Math.sqrt((lane?3_200_000:6_000_000)/(view.width*view.height)),8192/view.width,8192/view.height);
       const paper=el("section",{class:"pdf-page",data:{page:index}, "aria-label":`PDF 第 ${index+1} 页`});
       paper.style.width=`${view.width}px`;paper.style.height=`${view.height}px`;
       paper.style.setProperty("--scale-factor",view.scale);
@@ -505,16 +699,23 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
       const text=el("div",{class:"textLayer"});
       const highlights=el("div",{class:"pdf-highlights"});
       paper.append(bitmap,highlights,text);
-      canvas.append(paper);
+
       const renderTask=source.render({canvas:bitmap,canvasContext:bitmap.getContext("2d"),viewport:view,transform:ratio===1?null:[ratio,0,0,ratio,0,0]});
       const textTask=new book.pdfjs.TextLayer({textContentSource:source.streamTextContent(),container:text,viewport:view});
-      const leaf={index,view,paper,text,highlights,renderTask,marks:[]};
+      const leaf={index,view,paper,text,highlights,renderTask,textTask,marks:[],source};
       pdfLeaves.push(leaf);
-      textLayerTasks.push(textTask);
+      if(lane){
+        const row=lane.rows[index];
+        const old=lane.rows[page]?.offsetTop||0;
+        row.style.height=view.height+"px";row.replaceChildren(paper);
+        const shift=(lane.rows[page]?.offsetTop||0)-old;
+        if(shift)viewport.scrollTop+=shift;
+      }else canvas.append(paper);
+
       const sourceId=book.id;
       void renderTask.promise.catch(error=>{if(error.name!=="RenderingCancelledException"&&layer===layerNumber)tell(error.message,true);});
       void textTask.render().then(()=>{
-        if(nativeOcr && !text.textContent.trim()){
+        if(nativeOcr && paper.isConnected && !text.textContent.trim()){
           ocrQueue=ocrQueue.catch(()=>{}).then(()=>recognizePage(leaf,bitmap,layer,sourceId));
           void ocrQueue.catch(error=>{
             if(layer===layerNumber && book?.id===sourceId && error.name!=="RenderingCancelledException")tell(error.message,true);
@@ -522,18 +723,17 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
         }
       }).catch(error=>{if(error.name!=="AbortException"&&layer===layerNumber)tell(error.message,true);});
       leaf.marks=await api(`api/marks/${sourceId}/${index}`);
-      if(layer!==layerNumber||book?.id!==sourceId)return;
+      if(!paper.isConnected||layer!==layerNumber||book?.id!==sourceId)return;
       paintPdf(leaf);
-    }
+      if(lane && stickyProcess && paper.isConnected)renderMargin();
   }
 
-
   async function recognizePage(leaf, bitmap, layer, sourceId) {
-    if(layer!==layerNumber || book?.id!==sourceId)return;
+    if(!leaf.paper.isConnected || layer!==layerNumber || book?.id!==sourceId)return;
     let lines=recognizedPages.get(leaf.index);
     if(!lines){
       await leaf.renderTask.promise;
-      if(layer!==layerNumber || book?.id!==sourceId)return;
+      if(!leaf.paper.isConnected || layer!==layerNumber || book?.id!==sourceId)return;
       const image=document.createElement("canvas");
       const scale=Math.min(1,2400/Math.max(bitmap.width,bitmap.height));
       image.width=Math.max(1,Math.floor(bitmap.width*scale));
@@ -545,11 +745,11 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
       const png=await new Promise(resolve=>image.toBlob(resolve,"image/png"));
       if(!png || layer!==layerNumber || book?.id!==sourceId)return;
       lines=await api("api/recognize-pdf",{method:"POST",headers:{"X-Wenjian-Request":"1","Content-Type":"image/png"},body:png});
-      if(book?.id!==sourceId)return;
+      if(!leaf.paper.isConnected||book?.id!==sourceId)return;
       if(recognizedPages.size>=8)recognizedPages.delete(recognizedPages.keys().next().value);
       recognizedPages.set(leaf.index,lines);
     }
-    if(layer!==layerNumber || book?.id!==sourceId || !lines.length || viewport.contains(getSelection().anchorNode))return;
+    if(!leaf.paper.isConnected || layer!==layerNumber || book?.id!==sourceId || !lines.length || viewport.contains(getSelection().anchorNode))return;
     leaf.text.classList.add("ocr-text");
     const probe=document.createElement("canvas").getContext("2d");
     const han=/\p{Script=Han}/u;
@@ -630,7 +830,7 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     if(!anchor){
       const mark=existingMark(event);
       if(mark){selectMark(mark,event);return;}
-      markTools.hidden=true;return;
+      selected=null;markTools.hidden=true;return;
     }
     selected=anchor;
     if(book.format==="epub")offset=anchor.start;
@@ -640,7 +840,7 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
 
   function existingMark(event){
     if(book.format==="epub"){
-      const token=event.target.closest?.("[data-mark]");
+      const token=event.target?.closest?.("[data-mark]");
       return marks.find(m=>m.id===Number(token?.dataset.mark));
     }
     const leaf=pdfLeaves.find(l=>l.paper.contains(event.target));
@@ -661,7 +861,7 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
 
   function locateQuote(anchor, scroll=true){
     if(!chapter||chapter.text.slice(anchor.start,anchor.start+anchor.len)!==anchor.quote)return;
-    if(scroll){offset=anchor.start;layoutEpub(offset);}
+    if(scroll){offset=anchor.start;layoutEpub(offset);updateFolio();positionSave?.touch();renderMargin();}
     const first=gridNodes.find(x=>x.node&&x.start<=anchor.start&&x.end>anchor.start);
     const last=gridNodes.find(x=>x.node&&x.start<anchor.start+anchor.len&&x.end>=anchor.start+anchor.len);
     if(!first||!last)return;
@@ -676,7 +876,7 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     const anchor=structuredClone(selected);
     const root=stage.getBoundingClientRect();
     const ordinary=button("高亮",async()=>{const result=await change("highlight",{book:book.id,anchor,color:activeColor[0]});applyMark(result);hideSelection();});
-    markTools.replaceChildren(...(mark?.note?[]:[ordinary]),button(mark?.note?"编辑过程笔记":"过程笔记",()=>processEditor(anchor,mark)),
+    markTools.replaceChildren(...(mark?.note?[]:[ordinary]),button(mark?.note&&!mark.external?"编辑过程笔记":"过程笔记",()=>processEditor(anchor,mark)),
       button("引用到笔记",()=>addCitation(anchor)));
     markTools.hidden=false;
     markTools.style.left=`${Math.max(8,Math.min(stage.clientWidth-markTools.offsetWidth-8,point.right-root.left-markTools.offsetWidth))}px`;
@@ -702,73 +902,206 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     renderMargin();
   }
 
-  async function processEditor(anchor,mark) {
-    const current=await api("api/process-draft");
-    const questions=await api("api/questions");
+  async function resumeProcess(){
+    const draft=await api("api/process-draft");
+    if(!draft){tell("这份草稿已处理。");return;}
+    try{
+      if(book?.id!==draft.source)await open(draft.source,draft.anchor);
+      else await go(draft.anchor.page,draft.anchor.start);
+    }catch(error){
+      const copy=el("textarea",{readonly:true,"aria-label":"草稿内容"});
+      copy.value=draft.body;
+      dialog("暂时无法打开草稿原文",el("div",{class:"dialog-form"},
+        el("p",{class:"muted"},error.message),
+        el("blockquote",{},draft.anchor.quote),copy,
+        el("details",{class:"history"},el("summary",{},"放弃这份草稿"),
+          el("p",{},"放弃后不能恢复，请先复制需要保留的文字。"),
+          button("确认放弃这份草稿",async()=>{await change("dismiss_draft",{draft});dialogClose();await onExit();},"quiet")),
+        button("保留草稿并回到书库",async()=>{dialogClose();await onExit();},"primary")));
+      return;
+    }
+    if(book?.id!==draft.source)return;
+    await processEditor(draft.anchor,draft.mark_id?{id:draft.mark_id,note:draft.body}:null,true);
+  }
+
+  async function processEditor(anchor,mark,resuming=false) {
+    const owner=book?.id, run=generation;
+    const [current,questions]=await Promise.all([api("api/process-draft"),api("api/questions")]);
+    if(!owner||run!==generation||book?.id!==owner||processSave)return;
+    const markId=mark?.note&&!mark.external?mark.id:null;
+    const recover=current?.source===owner && current.anchor?.page===anchor.page &&
+      current.anchor.start===anchor.start && current.anchor.quote===anchor.quote &&
+      JSON.stringify(current.anchor.rects||[])===JSON.stringify(anchor.rects||[]) &&
+      (current.mark_id??null)===markId;
+    if(current&&(!recover||(!resuming&&current.extra?.length))){
+      dialog("还有一份过程笔记没写完",el("div",{class:"dialog-form"},
+        el("blockquote",{},current.anchor.quote),el("p",{class:"draft-preview"},current.body),
+        el("div",{class:"actions"},button("稍后再写",dialogClose,"quiet"),
+          button("继续上次的草稿",async()=>{dialogClose();await resumeProcess();},"primary"))));
+      return;
+    }
     const linked=el("select",{"aria-label":"关联问题"},el("option",{value:""},"关联问题（可选）"),
       questions.map(q=>el("option",{value:q.id},q.title)));
-    const recover=current?.source===book.id&&current?.anchor?.page===anchor.page&&current?.anchor?.start===anchor.start;
     const editor=el("textarea",{placeholder:"写下这段话带给你的想法","aria-label":"过程笔记正文"});
-    editor.value=recover?current.body:mark?.note||"";
+    editor.value=recover?current.body:mark?.external?"":mark?.note||"";
     const reason=el("input",{placeholder:"修改原因","aria-label":"修改原因"});
-    const make=()=>({source:book.id,anchor,mark_id:mark?.note?mark.id:null,body:editor.value,reason:reason.value});
-    processSave=autosaver(make,draft=>change("process_draft",{draft}));
-    editor.oninput=reason.oninput=()=>processSave.touch();
-    const panel=dialog("过程笔记",el("div",{class:"dialog-form"},el("blockquote",{},anchor.quote),editor,mark?.note?reason:null,linked,
-      button("保存",async()=>{
-        if(!editor.value.trim())throw Error("请先写下过程笔记。");
-        await processSave.flush();
-        await change("process_commit",{draft:make(),question:Number(linked.value)||null});
-        processSave.close();processSave=null;dialogClose();hideSelection();
+    if(recover)reason.value=current.reason||"";
+    const origin=recover?current:{source:owner,anchor,mark_id:markId};
+    const make=()=>({...origin,body:editor.value,reason:reason.value});
+    const saver=autosaver(make,draft=>change("process_draft",{draft}));
+    processSave=saver;
+    let busy=false;
+    editor.oninput=reason.oninput=()=>{if(!busy)saver.touch();};
+    const form=el("div",{class:"dialog-form"},el("blockquote",{},origin.anchor.quote),
+      mark?.external?el("p",{class:"draft-preview"},"Zotero 批注 · "+mark.note):null,
+      ...(origin.extra||[]).map(extra=>el("blockquote",{},extra.anchor.quote)),editor,markId?reason:null,linked);
+    const panel=dialog(recover?"继续过程笔记":"过程笔记",form);
+    async function finish(action){
+      if(busy||processSave!==saver)return;
+      busy=true;form.inert=true;
+      try{
+        await saver.flush();
+        if(action==="commit")await change("process_commit",{draft:make(),question:Number(linked.value)||null});
+        if(action==="discard")await change("dismiss_draft",{draft:make()});
+        saver.close();processSave=null;panel.close();
+        if(action!=="commit"||book?.id!==owner||generation!==run)return;
+        hideSelection();
         if(book.format==="epub"){
-          marks=await api(`api/marks/${book.id}/${page}`);
-          setEpubText();layoutEpub(offset);
-        } else for(const leaf of pdfLeaves){leaf.marks=await api(`api/marks/${book.id}/${leaf.index}`);paintPdf(leaf);}
+          const index=page;
+          const fresh=await api(`api/marks/${owner}/${index}`);
+          if(page!==index||generation!==run)return;
+          marks=fresh;setEpubText();layoutEpub(offset);
+        } else for(const leaf of pdfLeaves){
+          const fresh=await api(`api/marks/${owner}/${leaf.index}`);
+          if(generation!==run||!pdfLeaves.includes(leaf))continue;
+          leaf.marks=fresh;paintPdf(leaf);
+        }
         renderMargin();
-      },"primary")));
+      }finally{form.inert=false;busy=false;}
+    }
+    const commit=button("保存",async()=>{
+      if(!editor.value.trim())throw Error("请先写下过程笔记。");
+      await finish("commit");
+    },"primary");
+    const discard=recover?el("details",{class:"history"},el("summary",{},"放弃草稿"),
+      el("p",{class:"muted"},"只清除本次未保存的输入，已保存的笔记和高亮会保留。"),
+      button("确认放弃这份草稿",()=>finish("discard"),"quiet")):null;
+    form.append(el("div",{class:"actions"},discard,commit));
     const protect=event=>{
-      if(!processSave)return;
+      if(processSave!==saver)return;
       event.preventDefault();
-      void processSave.flush().then(()=>{processSave.close();processSave=null;panel.close();}).catch(()=>{});
+      void finish("close").catch(e=>tell(e.message,true));
     };
     panel.addEventListener("cancel",protect);
     panel.addEventListener("close",()=>panel.removeEventListener("cancel",protect),{once:true});
+    if(mark?.id) {
+      const references=el("details",{},el("summary",{},"这段原文出现在哪里"));
+      references.ontoggle=safe(async()=>{
+        if(!references.open||references.children.length>1)return;
+        const links=await api("api/backlinks/"+mark.id);
+        references.append(...(links.length?links.map(([label])=>el("p",{class:"muted"},label)):[el("p",{class:"muted"},"还没有引用这段原文。")]));
+      });
+      panel.querySelector(".dialog-form").append(references);
+    }
     editor.focus();
   }
 
-  function renderMargin(){
-    const available=book.format==="epub"
-      ? marks.filter(({anchor})=>columnForOffset(anchor.start)<spread+columns && columnForOffset(anchor.start+anchor.len-1)>=spread)
-      : pdfLeaves.flatMap(l=>l.marks);
-    annotationRail.replaceChildren(...available.filter(m=>m.note).map(m=>
-      button(m.note,()=>{
-        if(book.format==="epub")locateQuote(m.anchor);
-        const element=stage.querySelector(`[data-mark="${m.id}"]`);
-        element?.scrollIntoView({block:"nearest",inline:"nearest"});
-        return processEditor(m.anchor,m);
-      },"margin-note")));
-    annotationRail.hidden=!stickyProcess;
-    if(stickyProcess&&!annotationRail.children.length)
-      annotationRail.append(el("p",{class:"muted"},"当前页没有过程笔记"));
+  function queueWires(){
+    if(!stickyProcess||!book)return;
+    cancelAnimationFrame(marginFrame);
+    marginFrame=requestAnimationFrame(drawWires);
   }
 
-  async function toggleBoard(force){
+  function drawWires(){
+    if(!stage?.isConnected||!book)return;
+    wires.replaceChildren();
+    if(!stickyProcess || getComputedStyle(annotationRail).position==="absolute")return;
+    const base=stage.getBoundingClientRect(), view=viewport.getBoundingClientRect();
+    const rail=annotationRail.getBoundingClientRect();
+    if(rail.left < view.right-1)return;
+    const plans=[];
+    let end=10;
+    for(const note of annotationRail.querySelectorAll(".margin-note")){
+      const anchor=note._mark.anchor;
+      let rect;
+      if(book.format==="epub"){
+        const hit=gridNodes.find(n=>n.node && n.start<anchor.start+anchor.len && n.end>anchor.start && columnForOffset(n.end-1)>=spread);
+        if(hit){
+          const range=new Range();
+          range.setStart(hit.node,Math.max(0,anchor.start-hit.start));
+          range.setEnd(hit.node,Math.min(hit.node.length,anchor.start+anchor.len-hit.start));
+          rect=[...range.getClientRects()].find(r=>r.width && r.right>view.left && r.left<view.right);
+        }
+      }else{
+        rect=canvas.querySelector('[data-mark="'+note._mark.id+'"]')?.getBoundingClientRect();
+      }
+      const y=rect?(rect.top+rect.bottom)/2-base.top:end;
+      const top=Math.max(end,Math.min(y-14,rail.height-note.offsetHeight-6));
+      end=top+note.offsetHeight+7;
+      plans.push({note,rect,top,y});
+    }
+    for(const {note,top} of plans){note.style.position="absolute";note.style.top=top+"px";}
+    for(const {note,rect,y} of plans){
+      if(!rect||y<0||y>base.height)continue;
+      const finish=note.getBoundingClientRect().top-base.top+14;
+      if(finish<0||finish>base.height)continue;
+      const x=Math.min(rect.right-base.left+1,view.right-base.left-4), right=rail.left-base.left+7;
+      const path=document.createElementNS(wires.namespaceURI,"path");
+      path.setAttribute("d","M"+x+" "+y+" C"+(right-14)+" "+y+" "+(right-22)+" "+finish+" "+right+" "+finish);
+      wires.append(path);
+    }
+  }
+
+  function renderMargin(){
+    if(!book)return;
+    wires.replaceChildren();
+    annotationRail.hidden=!stickyProcess;
+    if(!stickyProcess){annotationRail.replaceChildren();return;}
+    const available=book.format==="epub"
+      ? marks.filter(({anchor})=>anchor && columnForOffset(anchor.start)<spread+columns && columnForOffset(anchor.start+anchor.len-1)>=spread)
+      : pdfLeaves.filter(l=>!continuous || l.index===page).flatMap(l=>l.marks);
+    const notes=available.filter(m=>m.note).sort((a,b)=>a.anchor.page-b.anchor.page||a.anchor.start-b.anchor.start);
+    annotationRail.replaceChildren(...notes.map(m=>{
+      const note=button(m.note,()=>{
+        if(book.format==="epub")locateQuote(m.anchor,false);
+        return processEditor(m.anchor,m);
+      },"margin-note");
+      note._mark=m;note.title=m.anchor.quote;
+      return note;
+    }));
+    if(!notes.length)annotationRail.append(el("p",{class:"muted"},"当前页没有过程笔记"));
+    if(!continuous)annotationRail.scrollTop=0;
+    queueWires();
+    for(const a of textLeaf?.getAnimations()||[])a.finished.then(queueWires,()=>{});
+  }
+
+  function toggleBoard(force){return boardAction(()=>showBoard(force));}
+  async function showBoard(force){
     rememberSelection();
     const open=force??board.hidden;
-    if(!open){await boardSave?.flush();boardSave?.close();boardSave=null;board.hidden=true;return;}
+    if(!open){boardGeneration++;await boardSave?.flush();boardSave?.close();boardSave=null;editor=null;board.hidden=true;return;}
     if(!board.hidden&&editor)return;
     board.hidden=false;
     await loadBoard(boardId);
   }
 
   async function loadBoard(id){
-    await boardSave?.flush();boardSave?.close();
+    const run=++boardGeneration;
+    await boardSave?.flush();
+    if(run!==boardGeneration||!book)return;
+    try{
     const [notes,record]=await Promise.all([api(`api/notes/${book.id}`),api(`api/notes/${book.id}/${id??"default"}`)]);
-    boardId=id;
+    if(run!==boardGeneration||!book)return;
     const opened=unpackBoard(record.body);
+    if(boardId!==id){
+      await change("select_board",{book:book.id,id});
+      if(run!==boardGeneration||!book)return;
+    }
+    boardSave?.close();
+    boardId=id;
     const chooser=el("select",{"aria-label":"本书笔记"},notes.map(n=>el("option",{value:n.id??""},n.title||(n.id?"未命名笔记":"随读笔记"))));
     chooser.value=id??"";
-    chooser.onchange=safe(()=>loadBoard(Number(chooser.value)||null));
+    chooser.onchange=safe(()=>boardAction(()=>loadBoard(Number(chooser.value)||null)));
     editor=el("textarea",{placeholder:"在这里写下自己的思考","aria-label":"笔记板正文"});
     editor.value=opened.text;
     currentCitations=opened.citations;
@@ -776,26 +1109,43 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     noteTitle.value=record.title;
     boardSave=autosaver(boardPayload,data=>change("save_note",{...data,commit:false}));
     editor.oninput=noteTitle.oninput=()=>boardSave.touch();
-    editor.ondragover=event=>{if(dragged||selected)event.preventDefault();};
+    editor.ondragover=event=>{if(dragged)event.preventDefault();};
     editor.ondrop=safe(async event=>{
-      const quote=dragged||selected;
+      const quote=dragged;
       if(!quote)return;
       event.preventDefault();dragged=null;await addCitation(quote);
     });
     const citations=el("div",{class:"citations",id:"citations"});
     board.replaceChildren(el("header",{class:"board-header"},el("strong",{},book.title),button("收起笔记板",()=>toggleBoard(false),"quiet")),
-      el("div",{class:"board-tools"},chooser,button("+ 新笔记",async()=>{await boardSave.flush();await loadBoard(await change("new_note",{book:book.id}));})),
+      el("div",{class:"board-tools"},chooser,button("+ 新笔记",()=>boardAction(async()=>{await boardSave.flush();await loadBoard(await change("new_note",{book:book.id}));}))),
       noteTitle,editor,citations,el("footer",{class:"actions"},
-      button("保存",async()=>{await boardSave.flush();await change("save_note",{...boardPayload(),commit:true});tell("笔记已保存");},"primary")));
+      button("保存",()=>boardAction(async()=>{await boardSave.flush();await change("save_note",{...boardPayload(),commit:true});tell("笔记已保存");}),"primary")));
     renderCitations();
+    }catch(error){
+      const chooser=board.querySelector("select");
+      if(chooser)chooser.value=boardId??"";
+      if(!editor)board.hidden=true;
+      throw error;
+    }
   }
 
   function boardPayload(){return {book:book.id,id:boardId,title:noteTitle.value,body:packBoard(editor.value,currentCitations)};}
   function renderCitations(){
     const slot=board.querySelector("#citations");
     slot.replaceChildren(...currentCitations.map((cite,i)=>{
-      const entry=el("details",{},el("summary",{},`摘录 ${i+1} · ${cite.label.slice(0,30)}`),el("blockquote",{},cite.label));
-      if(!cite.target)entry.append(button("回到原文",async()=>{
+      const entry=el("details",{},el("summary",{},`摘录 ${i+1} · ${cite.label}`));
+      if(!cite.target)entry.append(button("选择显示文字",async()=>{
+        const found=await api("api/quote/"+cite.id);
+        const original=found.anchor.quote;
+        const field=el("textarea",{"aria-label":"摘录原文",readonly:true});
+        field.value=original;
+        function setLabel(label){
+          if(!label.trim())throw Error("请在原文中选中要显示的文字。");
+          cite.label=label;boardSave.touch();renderCitations();dialogClose();
+        }
+        dialog("选择显示文字",el("div",{class:"dialog-form"},field,el("div",{class:"actions"},
+          button("显示全文",()=>setLabel(original)),button("使用选中文字",()=>setLabel(original.slice(field.selectionStart,field.selectionEnd)),"primary"))));
+      },"quiet"),button("回到原文",async()=>{
         const found=await api(`api/quote/${cite.id}`);
         if(found.book!==book.id)await open(found.book,found.anchor);
         else{await go(found.anchor.page,found.anchor.start);if(book.format==="epub")locateQuote(found.anchor);}
@@ -805,7 +1155,8 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
   }
 
   async function addCitation(anchor){
-    await toggleBoard(true);
+    await boardAction(async()=>{
+    await showBoard(true);
     await boardSave.flush();
     const next=currentCitations.length;
     const from=editor.selectionStart,to=editor.selectionEnd;
@@ -814,8 +1165,10 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     const result=await change("cite",{...boardPayload(),anchor,body:packBoard(replacement,citations)});
     const converted=unpackBoard(result.body);
     editor.value=converted.text;currentCitations=converted.citations;
-    hideSelection();renderCitations();editor.focus();
+    hideSelection();renderCitations();
     editor.setSelectionRange(from+token(next).length,from+token(next).length);
+    });
+    editor?.focus({preventScroll:true});
   }
 
   function comparePicker(catalog){
@@ -848,5 +1201,5 @@ export function createReader({api,change,element:el,tell,dialog,autosaver,mount,
     void safe(action)();
     return true;
   }
-  return { open, close, flush, setColors, allowOcr, back };
+  return { open, close, flush, setColors, allowOcr, back, resumeProcess };
 }

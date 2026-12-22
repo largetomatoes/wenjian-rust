@@ -12,6 +12,13 @@ use objc2::{
 use objc2_app_kit::*;
 use objc2_foundation::{NSNotificationCenter, NSSize};
 
+pub(super) fn style_prose(view: &NSTextView) {
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setLineSpacing(5.0);
+    paragraph.setParagraphSpacing(6.0);
+    view.setDefaultParagraphStyle(Some(&paragraph));
+}
+
 pub struct Row {
     label: String,
     sublabel: String,
@@ -62,7 +69,7 @@ impl Row {
             .action
             .is_some_and(|(action, _)| action == sel!(toggleQuestionReading:))
         {
-            return 76.0;
+            return 54.0;
         }
         if self.sublabel.is_empty() { 41.0 } else { 64.0 }
     }
@@ -94,11 +101,23 @@ impl Flow {
         form.addSubview(&label);
         let (scroll, body) = reading_text(m, rect(0.0, 90.0, 760.0, 139.0), "", true);
         scroll.setAutoresizingMask(A::ViewWidthSizable);
+        style_prose(&body);
         body.setAccessibilityLabel(Some(&ns("写下你的思考")));
         let placeholder = text(m, "写下你的思考…", 16.0, rect(13.0, 12.0, 460.0, 25.0));
         placeholder.setTextColor(Some(&appearance::color(0x758587, 0xa4b3af)));
         body.addSubview(&placeholder);
-        form.addSubview(&scroll);
+        let paper = appearance::color(0xf8f9f5, 0x29322c);
+        let field = appearance::bordered_surface(
+            m, scroll.frame(), &paper, &appearance::color(0xdbe3d9, 0x44564a), 9.0,
+        );
+        field.setAutoresizingMask(A::ViewWidthSizable);
+        scroll.setBorderType(NSBorderType::NoBorder);
+        scroll.setBackgroundColor(&paper);
+        body.setBackgroundColor(&paper);
+        body.setTextColor(Some(&appearance::color(0x30474c, 0xd5e1e5)));
+        scroll.setFrame(rect(4.0, 4.0, 752.0, 131.0));
+        field.addSubview(&scroll);
+        form.addSubview(&field);
         let origin = popup(
             owner,
             sel!(questionThoughtOptions:),
@@ -290,6 +309,10 @@ impl Flow {
                     23.0,
                 ),
             );
+            if row.action.is_none() && row.divider {
+                title.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
+                title.setTextColor(Some(&appearance::color(0x506d5d, 0xb8ceb8)));
+            }
             title.setAutoresizingMask(A::ViewWidthSizable);
             container.addSubview(&title);
             if !row.sublabel.is_empty() {
@@ -297,7 +320,7 @@ impl Flow {
                     m,
                     &row.sublabel,
                     12.0,
-                    rect(2.0, 9.0, content_width - 22.0, 22.0),
+                    rect(2.0, 9.0, button_width - 22.0, 22.0),
                 );
                 subtitle.setAutoresizingMask(A::ViewWidthSizable);
                 subtitle.setTextColor(Some(&appearance::color(0x6e8185, 0xa0b0ad)));
@@ -313,6 +336,12 @@ impl Flow {
                 appearance::toolbar_button(&control);
                 control.setTag(id as isize);
                 control.setAccessibilityLabel(Some(&ns(&row.label)));
+                let hint = if row.sublabel.is_empty() {
+                    row.label.clone()
+                } else {
+                    format!("{}\n{}", row.label, row.sublabel)
+                };
+                control.setToolTip(Some(&ns(&hint)));
                 control.setAutoresizingMask(A::ViewWidthSizable);
                 container.addSubview(&control);
             }

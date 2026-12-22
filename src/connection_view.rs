@@ -318,11 +318,15 @@ impl View {
             self.history
                 .addItemWithTitle(&ns(&format!("第 {version} 版 · {}", timestamp(time))));
         }
+        self.questions.addItemWithTitle(&ns("选择关联问题…"));
         let linked = store.connection_questions(id)?;
         let questions = store.questions()?;
         for row in crate::questions::tree(&questions) {
             let key = row.question.id;
-            let prefix = if linked.contains(&key) { "✓ " } else { "" };
+            if !linked.contains(&key) {
+                continue;
+            }
+            let prefix = "✓ ";
             let number = if row.number.is_empty() {
                 "核心"
             } else {
@@ -359,10 +363,16 @@ impl View {
         Ok(())
     }
 
-    pub fn chosen_question(&self) -> Option<(i64, i64)> {
-        let index = self.questions.indexOfSelectedItem().checked_sub(1)?;
+    pub fn chosen_question(&self) -> Option<(i64, Option<i64>)> {
+        let index = self.questions.indexOfSelectedItem();
         self.questions.selectItemAtIndex(0);
-        Some((self.draft.id?, *self.question_ids.get(index as usize)?))
+        if index == 1 {
+            return Some((self.draft.id?, None));
+        }
+        Some((
+            self.draft.id?,
+            Some(*self.question_ids.get(index.checked_sub(2)? as usize)?),
+        ))
     }
 
     pub fn close(&self, owner: &Controller) {
@@ -397,7 +407,7 @@ impl View {
             .iter()
             .position(|&question| question == id)
             .ok_or("missing relation question")?;
-        self.questions.selectItemAtIndex(index as isize + 1);
+        self.questions.selectItemAtIndex(index as isize + 2);
         Ok(())
     }
 

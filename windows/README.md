@@ -1,6 +1,8 @@
 # 问间 Rust Windows 试用版
 
-版本为 0.1，基线为同版本 Mac 问间。安装包适用于 64 位 Windows 10 和 Windows 11，可在安装时选择磁盘和目录。Windows 使用 Microsoft Edge WebView2 显示界面。如果系统缺少运行时，可从 [Microsoft 下载 WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。安装包附带运行时加载器。
+版本为 0.2（57），基线为同版本 Mac 问间。安装包适用于 64 位 Windows 10 和 Windows 11，可在安装时选择磁盘和目录。Windows 使用 Microsoft Edge WebView2 显示界面。如果系统缺少运行时，可从 [Microsoft 下载 WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。安装包附带运行时加载器。
+
+关闭窗口前保存当前草稿。托盘可用时，点击右上角关闭按钮会收起到托盘。再次启动或点击托盘图标会恢复原窗口。升级前请选择「保存并退出」，再运行安装包。检查更新可下载并校验安装程序。
 
 ## 使用现有资料
 
@@ -12,4 +14,4 @@
 
 在 Mac 安装 Rust 的 `x86_64-pc-windows-gnu` 目标、MinGW-w64、NSIS 和 Python 3，执行 `./build-windows.sh`。脚本校验并打包固定版本的 PDF.js，采用原问间图标，将安装包及 SHA256 文件写入「交付」。
 
-样本资料验收覆盖双页 PDF、EPUB 翻页、选字高亮、过程笔记关联问题、笔记板保存和完整备份恢复。坚果云传输通过本机 WebDAV 模拟验收。Windows 安装、Windows OCR 和真实账号访问仍待实机验收。问题图排版、PDF 连续模式、插件市场和应用内更新尚未与 Mac 对齐。
+样本资料验收覆盖双页 PDF、EPUB 翻页、选字高亮、过程笔记关联问题、笔记板保存和完整备份恢复。坚果云传输通过本机 WebDAV 模拟验收。阅读器支持 PDF 连续滚动、EPUB 目录搜索与跳页。Windows OCR 和真实坚果云账号传输还需按设备验证。问题图排版、插件商店和 Mac 版仍有差异。

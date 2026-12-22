@@ -152,15 +152,15 @@ pub fn panel(owner: &Controller, host: &NSView, entries: &[Entry]) -> Retained<O
         },
     );
     let frame = content.bounds();
-    let ink = appearance::color(0x344957, 0xd1dfe4);
-    let muted = appearance::color(0x718491, 0xa4b8c5);
-    let rule = appearance::color(0xe7ecef, 0x3d4b50);
+    let ink = appearance::color(0x304b42, 0xd1e0d6);
+    let muted = appearance::color(0x60756b, 0xb0c1b8);
+    let rule = appearance::color(0xe0e7df, 0x3d4b42);
     let width = frame.size.width;
     let header = frame.size.height;
     let title = label(
         m,
         "修改记录",
-        rect(25.0, header - 55.0, 380.0, 28.0),
+        rect(25.0, header - 48.0, 380.0, 28.0),
         19.0,
         &ink,
     );
@@ -169,8 +169,8 @@ pub fn panel(owner: &Controller, host: &NSView, entries: &[Entry]) -> Retained<O
     content.addSubview(&title);
     let desc = label(
         m,
-        &format!("{} 条记录，最近的在前面", entries.len()),
-        rect(25.0, header - 79.0, 380.0, 23.0),
+        &format!("共 {} 条 · 最近修改优先", entries.len()),
+        rect(25.0, header - 71.0, 380.0, 23.0),
         13.0,
         &muted,
     );
@@ -182,7 +182,7 @@ pub fn panel(owner: &Controller, host: &NSView, entries: &[Entry]) -> Retained<O
         sel!(closeWorkspaceHistory:),
         rect(width - 53.0, header - 52.0, 33.0, 30.0),
     );
-    appearance::toolbar_button(&close);
+    appearance::reader_action(&close);
     appearance::add_icon(&close, "xmark");
     close.setAccessibilityLabel(Some(&ns("关闭修改记录")));
     close.setKeyEquivalent(&ns("\u{1b}"));
@@ -190,7 +190,7 @@ pub fn panel(owner: &Controller, host: &NSView, entries: &[Entry]) -> Retained<O
     content.addSubview(&close);
 
     let scroll =
-        NSScrollView::initWithFrame(m.alloc(), rect(25.0, 16.0, width - 50.0, header - 107.0));
+        NSScrollView::initWithFrame(m.alloc(), rect(25.0, 16.0, width - 50.0, header - 96.0));
     scroll.setAutoresizingMask(A::ViewWidthSizable | A::ViewHeightSizable);
     scroll.setDrawsBackground(false);
     scroll.setHasVerticalScroller(true);
@@ -204,129 +204,86 @@ pub fn panel(owner: &Controller, host: &NSView, entries: &[Entry]) -> Retained<O
         .map(row_height)
         .sum::<f64>()
         .max(clip.bounds().size.height);
-    let list = NSView::initWithFrame(m.alloc(), rect(0.0, 0.0, w, height));
+    if entries.is_empty() {
+        let empty = appearance::empty_page(
+            m, clip.bounds(), "clock.arrow.circlepath", "还没有修改记录",
+            "修订问题、卡片或笔记后，可以在这里回顾变化",
+        );
+        scroll.setDocumentView(Some(&empty));
+        return overlay;
+    }
+    let list = crate::reading_shelf_rail::ShelfList::new(
+        m, objc2_foundation::NSSize::new(w, height),
+    );
     list.setAutoresizingMask(A::ViewWidthSizable);
-    let mut y = height;
+    let mut y = 0.0;
     let dates = NSDateFormatter::new();
     dates.setDateFormat(Some(&ns("yyyy/MM/dd HH:mm:ss")));
-    if entries.is_empty() {
-        let empty = label(
-            m,
-            "还没有修改记录",
-            rect(0.0, height - 83.0, w, 25.0),
-            14.0,
-            &muted,
-        );
-        empty.setAlignment(NSTextAlignment::Center);
-        list.addSubview(&empty);
-    }
     for (i, entry) in entries.iter().enumerate() {
         let h = row_height(entry);
-        y -= h;
         if i > 0 {
-            list.addSubview(&appearance::surface(
-                m,
-                rect(3.0, y + h - 1.0, w - 10.0, 1.0),
-                &rule,
-            ));
+            list.addSubview(&appearance::surface(m, rect(5.0, y, w - 14.0, 1.0), &rule));
         }
-        let badge = appearance::bordered_surface(
-            m,
-            rect(4.0, y + h - 36.0, 99.0, 21.0),
-            &appearance::color(0xedf3f6, 0x35464e),
-            &NSColor::clearColor(),
-            10.0,
-        );
-        badge.addSubview(&label(
-            m,
-            &entry.kind,
-            rect(8.0, 2.0, 86.0, 17.0),
-            11.0,
-            &muted,
-        ));
-        list.addSubview(&badge);
+        let kind = label(m, &entry.kind, rect(5., y + 14., 104., 18.), 12., &appearance::action_ink());
+        list.addSubview(&kind);
         let date = NSDate::dateWithTimeIntervalSince1970(entry.at as f64 / 1000.0);
         let time = label(
-            m,
-            &dates.stringFromDate(&date).to_string(),
-            rect(w - 199.0, y + h - 36.0, 188.0, 19.0),
-            11.0,
-            &muted,
+            m, &dates.stringFromDate(&date).to_string(),
+            rect(w - 208., y + 14., 167., 18.), 12., &muted,
         );
         time.setAlignment(NSTextAlignment::Right);
         list.addSubview(&time);
-        let title = label(
-            m,
-            &entry.owner,
-            rect(4.0, y + h - 62.0, w - 15.0, 21.0),
-            14.0,
-            &ink,
-        );
-        title.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
+        let title = label(m, &entry.owner, rect(5., y + 38., w - 24., 22.), 15., &ink);
+        title.setFont(Some(&NSFont::boldSystemFontOfSize(15.0)));
         list.addSubview(&title);
-        let excerpt = label(
-            m,
-            &entry.text,
-            rect(4.0, y + h - 108.0, w - 16.0, 42.0),
-            14.0,
-            &ink,
-        );
+        let excerpt = NSTextField::wrappingLabelWithString(&ns(&entry.text), m);
+        excerpt.setFont(Some(&NSFont::systemFontOfSize(14.0)));
+        excerpt.setTextColor(Some(&ink));
+        excerpt.setFrame(rect(5., y + 64., w - 24., 39.));
         excerpt.setMaximumNumberOfLines(2);
-        excerpt.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        if let Some(cell) = excerpt.cell() {
+            cell.setTruncatesLastVisibleLine(true);
+        }
         list.addSubview(&excerpt);
         if !entry.reason.trim().is_empty() {
-            let reason = appearance::surface(
-                m,
-                rect(4.0, y + 33.0, w - 15.0, 39.0),
-                &appearance::color(0xf5f7f8, 0x303b3e),
+            let reason = appearance::bordered_surface(
+                m, rect(5., y + h - 44., w - 20., 31.),
+                &appearance::color(0xf0f4ee, 0x303c34), &NSColor::clearColor(), 6.,
             );
             reason.addSubview(&label(
-                m,
-                &format!("修改原因　{}", entry.reason),
-                rect(9.0, 9.0, w - 39.0, 21.0),
-                12.0,
-                &muted,
+                m, &format!("修改原因　{}", entry.reason),
+                rect(8., 5., w - 40., 20.), 12., &muted,
             ));
             list.addSubview(&reason);
         }
-        let open = label(
-            m,
-            "打开所属笔记 ↗",
-            rect(w - 142.0, y + 7.0, 131.0, 19.0),
-            12.0,
-            &muted,
-        );
-        open.setAlignment(NSTextAlignment::Right);
+        let open = label(m, "↗", rect(w - 32., y + 10., 24., 23.), 15., &muted);
         list.addSubview(&open);
         let hit = button(
-            owner,
-            "",
-            sel!(openWorkspaceHistoryEntry:),
-            rect(4.0, y + 2.0, w - 14.0, h - 4.0),
+            owner, "", sel!(openWorkspaceHistoryEntry:), rect(3., y + 1., w - 9., h - 2.),
         );
         appearance::toolbar_button(&hit);
         hit.setTag(i as isize);
         hit.setAccessibilityLabel(Some(&ns(&format!(
-            "打开所属笔记，{}，{}",
-            entry.kind, entry.owner
+            "打开所属笔记，{}，{}", entry.kind, entry.owner
         ))));
+        hit.setToolTip(Some(&ns(&if entry.reason.trim().is_empty() {
+            format!("打开所属笔记 · {}", entry.owner)
+        } else {
+            format!("打开所属笔记 · {}\n修改原因 · {}", entry.owner, entry.reason)
+        })));
         list.addSubview(&hit);
+        y += h;
     }
     scroll.setDocumentView(Some(&list));
-    clip.scrollToPoint(NSPoint::new(
-        0.0,
-        (height - clip.bounds().size.height).max(0.0),
-    ));
+    clip.scrollToPoint(NSPoint::ZERO);
     scroll.reflectScrolledClipView(&clip);
     overlay
 }
 
 fn row_height(entry: &Entry) -> f64 {
-    if entry.reason.trim().is_empty() {
-        141.0
-    } else {
-        184.0
-    }
+    let short = entry.text.chars().take(43).count() <= 42 && !entry.text.contains('\n');
+    let base = if short { 96.0 } else { 116.0 };
+    base + if entry.reason.trim().is_empty() { 0.0 } else { 34.0 }
 }
 
 fn label(

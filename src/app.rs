@@ -1,3 +1,7 @@
+mod navigation;
+mod focus;
+mod shelf_lookup;
+mod typesetting;
 use crate::article_view::{Articles, Insertion};
 use crate::autosave::Autosave;
 use crate::board::{self, BoardView, Citation};
@@ -101,6 +105,8 @@ pub struct State {
     root: PathBuf,
     window: Retained<ReaderWindow>,
     reader_workspace: Retained<NSView>,
+    focus_shelf: Option<bool>,
+    focus_page: Retained<NSTextField>,
     reader_header: Retained<crate::reader_header::Header>,
     shelf_empty_title: Retained<NSTextField>,
     shelf_empty_caption: Retained<NSTextField>,
@@ -109,6 +115,7 @@ pub struct State {
     zotero_overlay: Option<Retained<crate::workspace_overlay::Overlay>>,
     workspace_split: Retained<NSSplitView>,
     reading_shelf: crate::reading_shelf_rail::Rail,
+    shelf_lookup: Option<shelf_lookup::Job>,
     reading_folders: Option<ReadingFolders>,
     board_panel: Retained<NSView>,
     board_button: Retained<NSButton>,
@@ -135,6 +142,7 @@ pub struct State {
     process_note_button: Retained<NSButton>,
     process_note_face: Retained<NSBox>,
     empty_reader_header: Retained<NSBox>,
+    trail: navigation::Trail,
     pdf_zoom_mode: PdfZoomMode,
     pdf_zoom_menu: Retained<NSPopUpButton>,
     editor: Retained<BoardView>,
@@ -154,7 +162,9 @@ pub struct State {
     facing_scan_next: Option<usize>,
     pdf_chapters: PdfChapterMenu,
     pdf_zoom: Retained<NSView>,
-    epub_menu: Retained<NSPopUpButton>,
+    epub_toc_button: Retained<NSButton>,
+    epub_toc: Option<crate::epub_toc::Drawer>,
+    epub_toc_folded: HashSet<usize>,
     epub_page_field: Retained<NSTextField>,
     epub_page_kind: Retained<NSTextField>,
     epub_view: epub_view::Reader,
@@ -177,6 +187,12 @@ pub struct State {
     backup_job: Option<Receiver<Result<usize>>>,
     cloud_sync_job: Option<crate::native_sync::Job>,
     cloud_sync_status: String,
+    sync_schedule: crate::sync_schedule::Schedule,
+    sync_generation: Option<crate::sync_schedule::Generation>,
+    sync_in_background: bool,
+    update_job: Option<crate::laptop_update::Job>,
+    oss_backup_job: Option<crate::oss_backup::Job>,
+    plugin_market_job: Option<crate::plugins::MarketJob>,
     pdf_export_job: Option<Receiver<Result<usize>>>,
     recovery: Option<Recovery>,
     shelf: Option<Shelf>,
@@ -222,10 +238,12 @@ enum EpubTarget<'a> {
 }
 
 impl EpubTarget<'_> {
-    fn offset(self, fragments: &HashMap<String, usize>) -> usize {
+    fn offset(self, fragments: &HashMap<String, usize>) -> Result<usize> {
         match self {
-            Self::Fragment(id) => id.and_then(|id| fragments.get(id)).copied().unwrap_or(0),
-            Self::Offset(offset) => offset,
+            Self::Fragment(Some(id)) => fragments.get(id).copied()
+                .ok_or_else(|| "原书的目录链接缺少定位点，可以从上一项目继续阅读。".into()),
+            Self::Fragment(None) => Ok(0),
+            Self::Offset(offset) => Ok(offset),
         }
     }
 }
@@ -234,6 +252,7 @@ struct PinnedProcessNotes {
     book: String,
     secondary: bool,
     pages: Vec<usize>,
+    text_bounds: Option<(usize, usize)>,
     view: Retained<NSBox>,
     column: Option<crate::process_margin::MarginColumn>,
 }
@@ -253,7 +272,7 @@ struct ReadingFolders {
     ideal_height: f64,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum PdfZoomMode {
     Width,
     Page,
@@ -289,6 +308,7 @@ pub struct ControllerState {
     text_changed: Cell<bool>,
     page_changed: Cell<bool>,
     reader_resized: Cell<bool>,
+    epub_resize_pending: Cell<bool>,
     reader_selection_changed: Cell<bool>,
     compare_changed: Cell<bool>,
     question_changed: Cell<bool>,
@@ -458,28 +478,55 @@ define_class!(
 
         #[unsafe(method(submitLibrarySearch:))]
         fn submit_library_search(&self, _sender: &AnyObject) {
+            self.run_library_lookup();
+        }
+
+        #[unsafe(method(toggleLibraryFilters:))]
+        fn toggle_library_filters(&self, _sender: &NSButton) {
+            self.with_state(|s| { if let Some(f)=&s.finder {f.toggle_filters();} Ok(()) });
+        }
+
+        #[unsafe(method(resetLibraryFilters:))]
+        fn reset_library_filters(&self, _sender: &NSButton) {
+            self.with_state(|s| { if let Some(f)=&s.finder {f.reset_filters();} Ok(()) });
+            self.run_library_lookup();
+        }
+
+        #[unsafe(method(filterLibraryResults:))]
+        fn filter_library_results(&self, _sender:&NSPopUpButton) {
+            let mut refs=false;
             self.with_state(|s| {
-                s.collect_flags(self);
-                let result = s.flush_draft().and_then(|()| s.flush_question_draft())
-                    .and_then(|()| s.flush_cards(self)).and_then(|()| s.flush_articles());
-                if let Some(finder) = &mut s.finder {
-                    if let Err(error) = result.and_then(|()| finder.submit(&s.root)) {
-                        finder.message(&error.to_string());
-                    }
-                }
+                if let Some(f)=&mut s.finder && f.references() {refs=true;f.display(self,0);}
                 Ok(())
             });
+            if !refs {self.run_library_lookup();}
+        }
+
+        #[unsafe(method(pageLibraryResults:))]
+        fn page_library_results(&self, sender:&NSButton) {
+            self.with_state(|state|{if let Some(view)=&mut state.finder {view.display(self,sender.tag());}Ok(())});
         }
 
         #[unsafe(method(openLibraryHit:))]
         fn open_library_hit(&self, sender: &NSButton) {
             self.with_state(|s| {
                 if let Some((target, query)) = s.finder.as_ref().and_then(|view| view.target(sender.tag())) {
+                    let references = s.finder.as_ref().is_some_and(|f| f.references());
+                    if references { s.close_preview(); }
                     let result = if let Some(request) = s.article_insertion {
                         s.accept_article_material(request, target)
+                    } else if let (FoundMaterial::Question(q), Some(part)) = (&target, s.finder.as_ref().and_then(|v| v.section(sender.tag()))) {
+                        s.show_card_question(self, *q)?;
+                        if let Some(view) = &mut s.questions {
+                            view.focus_section(&s.store, part)?;
+                        }
+                        Ok(())
                     } else {
                         s.open_found_material(self, target, &query)
                     };
+                    if references && result.is_ok() && let Some(finder) = &s.finder {
+                        finder.window.orderOut(None);
+                    }
                     if let Err(error) = result
                         && let Some(finder) = &s.finder {
                         finder.message(&error.to_string());
@@ -736,7 +783,7 @@ define_class!(
             self.with_state(|s| {
                 s.flush_question_draft()?;
                 s.flush_cards(self)?;
-                s.present_reader(self)
+                s.resume_reader(self)
             });
         }
 
@@ -925,9 +972,20 @@ define_class!(
                 return;
             }
             let status = self.ivars().state.get().and_then(|state| {
-                state.try_borrow().ok().map(|state| state.cloud_sync_status.clone())
+                state.try_borrow().ok().map(|state| {
+                    if state.cloud_sync_job.is_none() && let Some(hint) = state.sync_schedule.pause_hint() {
+                        return hint;
+                    }
+                    state.cloud_sync_status.clone()
+                })
             }).unwrap_or_else(|| "资料保存在本机".into());
-            let menu = crate::workspace_settings::sync_menu(self, &status);
+            let info = self.ivars().state.get().and_then(|cell|cell.try_borrow().ok().map(|s| {
+                let recent = crate::workspace_settings::sync_info(&s.store,s.sync_schedule.minutes);
+                let pending = s.sync_generation.is_none() && s.sync_schedule.has_upload() &&
+                    crate::sync_schedule::Generation::read(&s.store).is_ok_and(|g| s.sync_schedule.changed(g));
+                (recent,pending)
+            })).unwrap_or_default();
+            let menu = crate::workspace_settings::sync_menu(self, &status, &info.0, info.1);
             self.show_tool_popover(sender, &menu);
         }
 
@@ -958,6 +1016,98 @@ define_class!(
                 }
                 Ok(())
             });
+        }
+
+        #[unsafe(method(configureAutoSync:))]
+        fn configure_auto_sync(&self, _sender: &AnyObject) {
+            self.with_state(|state| {
+                use crate::sync_schedule::OPTIONS;
+                let alert = NSAlert::new(self.mtm());
+                alert.setMessageText(&ns("自动同步"));
+                alert.setInformativeText(&ns("到达所选间隔且本机有改动时，上传到坚果云。云端有不同版本时，请先查看云端副本。"));
+                let choices = NSPopUpButton::initWithFrame_pullsDown(self.mtm().alloc(),
+                    rect(0.0, 0.0, 250.0, 27.0), false);
+                for (index, minutes) in OPTIONS.into_iter().enumerate() {
+                    let label = if minutes == 0 { "手动同步".to_string() } else { format!("每 {minutes} 分钟") };
+                    choices.addItemWithTitle(&ns(&label));
+                    if minutes == state.sync_schedule.minutes {
+                        choices.selectItemAtIndex(index as isize);
+                    }
+                }
+                alert.setAccessoryView(Some(&choices));
+                alert.addButtonWithTitle(&ns("保存"));
+                alert.addButtonWithTitle(&ns("取消"));
+                if alert.runModal() != NSAlertFirstButtonReturn { return Ok(()); }
+                let Some(minutes) = OPTIONS.get(choices.indexOfSelectedItem() as usize) else { return Ok(()); };
+                state.sync_schedule.set(&state.root, *minutes)?;
+                state.cloud_sync_status = choices.titleOfSelectedItem().map_or_else(
+                    || "自动同步设置已保存".into(), |title| format!("自动同步设置 · {title}"));
+                Ok(())
+            });
+        }
+
+        #[unsafe(method(openNativeOss:))]
+        fn open_native_oss(&self, sender: &NSButton) {
+            use crate::oss_backup::{self, Action};
+            self.close_navigation();
+            self.with_state(|state| {
+                if state.oss_backup_job.is_some() {
+                    state.update_alert(self, "OSS 正在处理备份", "处理完成后会显示结果。");
+                    return Ok(());
+                }
+                let action = match sender.tag() {
+                    0 => {
+                        let Some(config) = state.oss_connection_form(self)? else { return Ok(()); };
+                        Action::Check(config)
+                    }
+                    1 => {
+                        let alert = NSAlert::new(self.mtm());
+                        alert.setMessageText(&ns("备份到阿里云 OSS？"));
+                        alert.setInformativeText(&ns("上传当前笔记、批注、草稿和书籍到设置的 Bucket，创建一份带时间的备份。"));
+                        alert.addButtonWithTitle(&ns("备份"));
+                        alert.addButtonWithTitle(&ns("取消"));
+                        if alert.runModal() != NSAlertFirstButtonReturn { return Ok(()); }
+                        state.collect_flags(self);
+                        state.flush_library(self)?;
+                        Action::Save
+                    }
+                    2 => Action::List,
+                    3 => {
+                        let alert = NSAlert::new(self.mtm());
+                        alert.setMessageText(&ns("清除本机保存的 OSS 连接？"));
+                        alert.setInformativeText(&ns("之后可以重新连接同一个 Bucket 查找已有备份。"));
+                        alert.addButtonWithTitle(&ns("取消"));
+                        alert.addButtonWithTitle(&ns("清除连接"));
+                        if alert.runModal() == NSAlertSecondButtonReturn { oss_backup::forget()?; }
+                        return Ok(());
+                    }
+                    _ => return Ok(()),
+                };
+                state.start_oss_backup(self, action);
+                Ok(())
+            });
+        }
+
+        #[unsafe(method(checkNativeUpdate:))]
+        fn check_native_update(&self, _sender: &AnyObject) {
+            self.with_state(|state| {
+                if state.update_job.is_some() {
+                    state.update_alert(self, "更新任务正在进行", "检查或下载完成后会显示结果。");
+                } else {
+                    match crate::laptop_update::check(crate::laptop_update::CURRENT.into()) {
+                        Ok(job) => state.update_job = Some(job),
+                        Err(error) => state.update_alert(self, "无法检查更新", &error.to_string()),
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        #[unsafe(method(openReleasePage:))]
+        fn open_release_page(&self, _sender: &AnyObject) {
+            if let Some(url) = NSURL::URLWithString(&ns(&crate::laptop_update::release_page())) {
+                NSWorkspace::sharedWorkspace().openURL(&url);
+            }
         }
 
         #[unsafe(method(openAuthorLetter:))]
@@ -996,6 +1146,18 @@ define_class!(
         #[unsafe(method(closeWorkspacePreference:))]
         fn close_workspace_preference(&self, _sender: &AnyObject) {
             self.with_questions(|questions, _| { questions.close_preference(); Ok(()) });
+        }
+
+        #[unsafe(method(openPluginMarket:))]
+        fn open_plugin_market(&self, _sender: &AnyObject) {
+            self.with_state(|state| {
+                if state.plugin_market_job.is_some() {
+                    state.update_alert(self, "正在读取插件市场", "读取完成后会显示结果。");
+                } else {
+                    state.plugin_market_job = Some(crate::plugins::browse_market(None)?);
+                }
+                Ok(())
+            });
         }
 
         #[unsafe(method(openNativePlugins:))]
@@ -1205,7 +1367,7 @@ define_class!(
         }
 
         #[unsafe(method(tick:))]
-        fn tick(&self, _timer: &NSTimer) {
+        fn tick(&self, timer: &NSTimer) {
             let smoke = self.ivars().smoke.borrow_mut().take();
             if let Some(smoke) = smoke {
                 let awaiting_kill = matches!(smoke.mode, SmokeMode::CrashArm | SmokeMode::BackupArm);
@@ -1267,6 +1429,16 @@ define_class!(
             }
             self.with_state(|s| {
                 s.collect_flags(self);
+                // Slow down maintenance when no one is interacting. Drafts and
+                // network jobs keep polling; input actions still run immediately.
+                let app = NSApplication::sharedApplication(self.mtm());
+                let last = app.currentEvent().map(|ev| ev.timestamp()).unwrap_or_default();
+                let idle = !app.isActive() || NSProcessInfo::processInfo().systemUptime() - last > 12.;
+                if idle && !s.scan.pending() && !s.compare.scan.pending() && s.page_due.is_none()
+                    && s.compare_due.is_none() && s.shelf_lookup.is_none() && !s.draft_due.pending()
+                    && !self.ivars().reader_resized.get() && !self.ivars().reader_selection_changed.get() {
+                    timer.setFireDate(&NSDate::dateWithTimeIntervalSinceNow(if app.isActive(){0.28}else{0.6}));
+                }
                 if let Some(questions) = &mut s.questions {
                     questions.poll(&s.store);
                 }
@@ -1283,11 +1455,16 @@ define_class!(
                 if let Some(connection) = &mut s.connection_editor {
                     connection.poll(&s.store);
                 }
+                s.poll_shelf_matches(self)?;
                 s.poll_import(self)?;
                 s.poll_zotero(self)?;
                 if let Some(records) = &mut s.reading_records { records.poll(self, &s.root); }
                 s.poll_backup()?;
                 s.poll_cloud_sync(self);
+                s.poll_sync_schedule(self);
+                s.poll_update(self);
+                s.poll_oss_backup(self);
+                s.poll_plugin_market(self);
                 s.poll_pdf_export();
                 if let Some(recovery) = &mut s.recovery { recovery.poll(); }
                 s.poll_book_scan();
@@ -1295,7 +1472,8 @@ define_class!(
                 if let Some(finder) = &mut s.finder { finder.poll(self); }
                 s.poll_epub_pages();
                 s.poll_pdf_scan()?;
-                if let Some(message) = s.compare.poll(&s.store, !s.scan.busy())? {
+                let reading = s.reader_visible() || s.reader_overlay.is_none();
+                if let Some(message) = s.compare.poll(&s.store, reading && !s.scan.busy())? {
                     s.compare.ocr_status(&message);
                     if message.contains("失败") || message.contains("未存入") {
                         s.message(&format!("对照书 · {message}"));
@@ -1306,26 +1484,36 @@ define_class!(
                     s.refresh_selection_actions();
                 }
                 let pointer_down = NSEvent::pressedMouseButtons() != 0;
+                if self.ivars().epub_resize_pending.replace(false) {
+                    s.finish_epub_resize();
+                }
                 if !pointer_down && self.ivars().reader_resized.replace(false) {
-                    if let Some(page) = s.reader_page() {
+                    if s.epub.is_some() {
+                        s.layout_epub_body();
+                        s.update_epub_page_field();
+                    } else if let Some(page) = s.reader_page() {
                         s.layout_pdf_view(page);
                     }
                 }
                 let now = Instant::now();
                 s.margin_hover.poll(now);
+                if s.focus_shelf.is_some() && s.reader_visible() && !pointer_down {
+                    s.reveal_focus_header();
+                }
                 if !s.follow_process_notes { s.place_pinned_notes(); }
                 s.place_reading_folders();
+                s.place_epub_toc();
                 if s.draft_due.ready(now) && !s.composing_reading_note() {
                     if let Err(error) = s.flush_draft() {
                         s.draft_due.retry(now);
                         return Err(error);
                     }
                 }
-                if !pointer_down && s.page_due.is_some_and(|deadline| deadline <= now) {
+                if reading && !pointer_down && s.page_due.is_some_and(|deadline| deadline <= now) {
                     s.page_due = None;
                     s.update_page()?;
                 }
-                if !pointer_down && s.compare_due.is_some_and(|deadline| deadline <= now) {
+                if reading && !pointer_down && s.compare_due.is_some_and(|deadline| deadline <= now) {
                     s.compare_due = None;
                     s.compare.refresh(&s.store, !s.scan.busy())?;
                 }
@@ -1361,8 +1549,10 @@ define_class!(
             self.with_state(|state| {
                 state.set_board_visible(false)?;
                 state.set_shelf_rail_visible(true);
-                state.refresh_shelf_rail(self)?;
-                state.present_reader(self)
+                if state.reader_visible() {
+                    state.refresh_shelf_rail(self)?;
+                }
+                state.resume_reader(self)
             });
         }
 
@@ -1822,6 +2012,37 @@ define_class!(
             }
         }
 
+        #[unsafe(method(importLegacyBackup:))]
+        fn import_legacy_backup(&self, _sender: &AnyObject) {
+            self.close_navigation();
+            let picker = NSOpenPanel::openPanel(self.mtm());
+            picker.setCanChooseDirectories(false);
+            picker.setAllowsMultipleSelection(false);
+            picker.setMessage(Some(&ns("选择旧版问间导出的完整备份。")));
+            if picker.runModal() != NSModalResponseOK { return; }
+            let Some(source) = picker.URL().and_then(|url| url.path()) else { return; };
+            let target = NSSavePanel::savePanel(self.mtm());
+            target.setCanCreateDirectories(true);
+            target.setNameFieldStringValue(&ns("问间迁移资料库"));
+            target.setMessage(Some(&ns("迁移会生成一份新的 Rust 资料库。")));
+            if target.runModal() != NSModalResponseOK { return; }
+            let Some(destination) = target.URL().and_then(|url| url.path()) else { return; };
+            self.with_state(|state| {
+                let destination = PathBuf::from(destination.to_string());
+                let result = (|| {
+                    state.check_recovery_target(&destination)?;
+                    state.recovery.get_or_insert_with(|| Recovery::new(self))
+                        .start_legacy(PathBuf::from(source.to_string()), destination)
+                })();
+                if let Err(error) = result {
+                    let view = state.recovery.get_or_insert_with(|| Recovery::new(self));
+                    view.error(&error.to_string());
+                    view.show();
+                }
+                Ok(())
+            });
+        }
+
         #[unsafe(method(openRecoveredLibrary:))]
         fn open_recovered_library(&self, _sender: &AnyObject) {
             self.with_state(|state| {
@@ -1849,6 +2070,18 @@ define_class!(
                     Ok(())
                 });
             }
+        }
+
+        #[unsafe(method(correctScanText:))]
+        fn correct_scan_text(&self, _sender: &NSButton) {
+            self.close_navigation();
+            self.with_state(|s| s.edit_scan(self,false));
+        }
+
+        #[unsafe(method(undoScanText:))]
+        fn undo_scan_text(&self,_sender:&NSButton) {
+            self.close_navigation();
+            self.with_state(|s| s.edit_scan(self,true));
         }
 
         #[unsafe(method(recognizePage:))]
@@ -1986,6 +2219,87 @@ define_class!(
             self.with_state(|s| s.mark(MarkKind::Excerpt));
         }
 
+        #[unsafe(method(showEpubStyle:))]
+        fn show_epub_style(&self,sender:&NSButton){
+            self.with_state(|s| {
+                if s.epub.is_some() {
+                    self.show_tool_popover(sender,&typesetting::panel(self,s.epub_view.style.get()));
+                }
+                Ok(())
+            });
+        }
+
+        #[unsafe(method(setEpubStyle:))]
+        fn set_epub_style(&self,sender:&NSPopUpButton) {
+            self.with_state(|s|{
+                let mut style=s.epub_view.style.get();
+                if let Some(choice)=style.0.get_mut(sender.tag() as usize){
+                    let Some(item) = sender.selectedItem() else { return Ok(()) };
+                    *choice = item.tag() as usize;
+                    s.apply_type(self,style)?;
+                }
+                Ok(())
+            });
+        }
+
+        #[unsafe(method(resetEpubStyle:))]
+        fn reset_epub_style(&self,_sender:&AnyObject) {
+            self.close_navigation();
+            self.with_state(|s|s.apply_type(self,Default::default()));
+        }
+
+        #[unsafe(method(compactPdfMenu:))]
+        fn compact_pdf_menu(&self,_sender:&AnyObject){
+            self.close_navigation();
+            let Some(cell)=self.ivars().state.get() else {return};
+            let Ok(state)=cell.try_borrow() else {return};
+            let control=state.pdf_chapters.button.clone();
+            let header=state.reader_header.clone();
+            drop(state);
+            if let Some(menu)=control.menu(){
+                menu.popUpMenuPositioningItem_atLocation_inView(None,NSPoint::new(148.0,12.0),Some(&header));
+            }
+        }
+
+        #[unsafe(method(compactPdfFit:))]
+        fn compact_pdf_fit(&self,_sender:&AnyObject){
+            self.close_navigation();
+            self.with_state(|s|s.set_pdf_zoom_mode(if s.pdf_zoom_mode==PdfZoomMode::Page {PdfZoomMode::Width} else {PdfZoomMode::Page}));
+        }
+
+        #[unsafe(method(readBack:))]
+        fn read_back(&self, _sender: &AnyObject) {
+            self.close_navigation();
+            self.with_state(|s| s.navigate(self,false));
+        }
+
+        #[unsafe(method(readForward:))]
+        fn read_forward(&self, _sender: &AnyObject) {
+            self.close_navigation();
+            self.with_state(|s| s.navigate(self,true));
+        }
+
+        #[unsafe(method(showDestinations:))]
+        fn show_destinations(&self,sender:&NSButton){
+            self.close_navigation();
+            self.with_state(|s| {
+                let id=if sender.tag()>0 {Some(sender.tag() as i64)} else {s.selected_saved.as_ref().map(|(_,id)|*id)};
+                if let Some(id)=id {s.show_destinations(self,id)?;}
+                Ok(())
+            });
+        }
+
+        #[unsafe(method(toggleFocusMode:))]
+        fn toggle_focus_mode(&self, _sender: &AnyObject) {
+            self.close_navigation();
+            self.with_state(|s| {
+                if s.reader_visible() && s.current.is_some() {
+                    s.set_focus(s.focus_shelf.is_none());
+                }
+                Ok(())
+            });
+        }
+
         #[unsafe(method(openReadingActions:))]
         fn open_reading_actions(&self, sender: &NSButton) {
             let mut items = vec![
@@ -1997,6 +2311,12 @@ define_class!(
                 ("全书过程笔记", "text.bubble", sel!(openBookProcessNotes:)),
             ];
             if let Some(cell)=self.ivars().state.get() && let Ok(state)=cell.try_borrow() {
+                if state.current.is_some() {
+                    items.insert(0,(if state.focus_shelf.is_some() {"退出沉浸阅读"} else {"沉浸阅读"},"viewfinder",sel!(toggleFocusMode:)));
+                }
+                if state.selected_saved.is_some(){items.insert(0,("引用去向","arrow.triangle.branch",sel!(showDestinations:)));}
+                if !state.trail.next.is_empty(){items.insert(0,("前进到下一处","arrow.right",sel!(readForward:)));}
+                if !state.trail.back.is_empty(){items.insert(0,("回到上一处","arrow.left",sel!(readBack:)));}
                 if state.compare.book.is_some() {
                     items.push(("加入共同选文", "plus.circle", sel!(collectCommonExcerpt:)));
                     items.push(("写共同过程笔记", "rectangle.split.2x1", sel!(writeCommonProcess:)));
@@ -2005,6 +2325,18 @@ define_class!(
                     }
                 }
                 if state.current.as_ref().is_some_and(|book| book.format==BookFormat::Pdf) {
+                    if state.pdf_chapters.button.frame().origin.x<0.0 {
+                        items.insert(0,("章节","list.bullet",sel!(compactPdfMenu:)));
+                    }
+                    if state.reader_header.bounds().size.width<350.0 {
+                        items.insert(0,(if state.pdf_zoom_mode==PdfZoomMode::Page {"适合宽度"}else{"适合页面"},"arrow.up.left.and.arrow.down.right",sel!(compactPdfFit:)));
+                    }
+                    items.push(("校正选中文字…","pencil.line",sel!(correctScanText:)));
+                    if let Some(book)=&state.current
+                        && let Some(page)=state.scan.visible_anchor(&state.reader).map(|a|a.page).or_else(||state.reader_page())
+                        && state.store.has_corrections(&book.id,page).unwrap_or(false) {
+                        items.push(("撤销本页上次校正","arrow.uturn.backward",sel!(undoScanText:)));
+                    }
                     items.push(("导出批注版 PDF…", "square.and.arrow.up", sel!(exportAnnotatedPdf:)));
                 }
             }
@@ -2093,10 +2425,29 @@ define_class!(
             });
         }
 
+        #[unsafe(method(toggleMarginLength:))]
+        fn toggle_margin_length(&self, sender:&NSButton) {
+            self.with_state(|state| {
+                if let Some(column) = state.pinned_notes.as_ref().and_then(|n|n.column.as_ref()) {
+                    column.toggle_length(sender.tag() as i64);
+                    state.place_pinned_notes();
+                    column.reveal(sender.tag() as i64);
+                    state.place_pinned_notes();
+                }
+                Ok(())
+            });
+        }
+
         #[unsafe(method(openMarginNoteDetail:))]
         fn open_margin_note_detail(&self, sender: &NSButton) {
             self.close_navigation();
-            self.with_state(|state| state.show_reading_preview_at(self,sender.tag() as i64,None,Some(sender)));
+            self.with_state(|state| {
+                let id = sender.tag() as i64;
+                if let Some(notes) = &state.pinned_notes && let Some(column)=&notes.column {
+                    column.emphasize(id, |anchor| state.pane_anchor_rects(notes.secondary,anchor));
+                }
+                state.show_reading_preview_at(self,id,None,Some(sender))
+            });
         }
 
         #[unsafe(method(collectCommonExcerpt:))]
@@ -2435,9 +2786,51 @@ define_class!(
             self.with_state(|state| state.turn_visible_epub(self, tag.abs() == 2, tag.signum()));
         }
 
-        #[unsafe(method(chooseEpubChapter:))]
-        fn choose_epub_chapter(&self, _sender: &AnyObject) {
-            self.with_state(|s| s.choose_chapter());
+        #[unsafe(method(toggleEpubToc:))]
+        fn toggle_epub_toc(&self, _sender: &AnyObject) {
+            self.with_state(|s| {
+                s.toggle_epub_toc(self);
+                Ok(())
+            });
+        }
+
+        #[unsafe(method(filterEpubToc:))]
+        fn filter_epub_toc(&self, _sender: &NSSearchField) {
+            self.with_state(|s| {
+                s.refresh_epub_toc(self, false);
+                Ok(())
+            });
+        }
+
+        #[unsafe(method(scrollEpubToc:))]
+        fn scroll_epub_toc(&self, _sender: &NSNotification) {
+            if let Some(s) = self.ivars().state.get().and_then(|cell| cell.try_borrow_mut().ok())
+                && let (Some(drawer), Some(session)) = (&s.epub_toc, &s.epub)
+            {
+                drawer.render_visible(self, &session.book.toc, &s.epub_toc_folded);
+            }
+        }
+
+        #[unsafe(method(foldEpubToc:))]
+        fn fold_epub_toc(&self, sender: &NSButton) {
+            self.with_state(|s| {
+                let i = sender.tag() as usize;
+                if !s.epub_toc_folded.remove(&i) {
+                    s.epub_toc_folded.insert(i);
+                }
+                s.refresh_epub_toc(self, false);
+                Ok(())
+            });
+        }
+
+        #[unsafe(method(jumpEpubToc:))]
+        fn jump_epub_toc(&self, sender: &NSButton) {
+            self.with_state(|s| {
+                if let Err(error) = s.jump_epub_toc(sender.tag() as usize) {
+                    s.update_alert(self, "无法跳转到这一节", &error.to_string());
+                }
+                Ok(())
+            });
         }
 
         #[unsafe(method(choosePdfChapter:))]
@@ -2450,9 +2843,47 @@ define_class!(
             self.apply_pdf_chapter_choice(true);
         }
 
-        #[unsafe(method(epubScrolled:))]
-        fn epub_scrolled(&self, _sender: &NSNotification) {
-            self.ivars().page_changed.set(true);
+        // The viewport can shrink before the next run-loop tick. Reflow here
+        // rather than waiting for mouse-up and the debounced position save.
+        #[unsafe(method(epubViewportResized:))]
+        fn epub_viewport_resized(&self, sender: &NSNotification) {
+            let Some(view) = sender.object().and_then(|o| o.downcast::<NSBox>().ok()) else {
+                return;
+            };
+            if view.isHidden() {
+                return;
+            }
+            let Some(s) = self.ivars().state.get().and_then(|cell| cell.try_borrow_mut().ok()) else {
+                // An app-driven split change can send a nested notification.
+                self.ivars().epub_resize_pending.set(true);
+                return;
+            };
+            if std::ptr::eq(&*view, &*s.epub_view.view) && s.epub.is_some() {
+                if view.inLiveResize() {
+                    s.epub_view.fit_live_spread();
+                } else {
+                    s.update_epub_page_field();
+                }
+            } else if std::ptr::eq(&*view, &*s.compare.epub.view) && s.compare.epub_chapter().is_some() {
+                if view.inLiveResize() {
+                    s.compare.epub.fit_live_spread();
+                } else {
+                    s.compare.update_controls();
+                }
+            }
+        }
+
+        #[unsafe(method(epubResizeEnded:))]
+        fn epub_resize_ended(&self, sender: &NSNotification) {
+            let Some(s) = self.ivars().state.get().and_then(|cell| cell.try_borrow_mut().ok()) else {
+                self.ivars().epub_resize_pending.set(true);
+                return;
+            };
+            if let Some(window) = sender.object().and_then(|o| o.downcast::<NSWindow>().ok())
+                && s.reader_workspace.window().as_deref() == Some(&*window)
+            {
+                s.finish_epub_resize();
+            }
         }
 
         #[unsafe(method(jumpPage:))]
@@ -2460,7 +2891,7 @@ define_class!(
             self.with_state(|s| {
                 let number = s.page_field.stringValue().to_string().trim().parse::<usize>()
                     .ok().and_then(|p| p.checked_sub(1)).ok_or("请输入有效页码。")?;
-                s.go_to_page(number)
+                s.track_jump(|s|s.go_to_page(number))
             });
         }
 
@@ -2615,7 +3046,7 @@ impl Controller {
                     match if comparison {
                         state.compare.go_to_pdf_page(page)
                     } else {
-                        state.go_to_page(page)
+                        state.track_jump(|s|s.go_to_page(page))
                     } {
                         Ok(()) => Ok(None),
                         Err(error) => Err(error),
@@ -3032,6 +3463,14 @@ impl Controller {
         let Ok(mut state) = state.try_borrow_mut() else {
             return false;
         };
+        if state.epub.is_some() && let Some((rect,body))=state.epub_view.footnote_at(at) {
+            self.present_footnote(&state.epub_view.view,rect,&body);
+            return true;
+        }
+        if state.compare.attached() && let Some((rect,body))=state.compare.epub.footnote_at(at) {
+            self.present_footnote(&state.compare.epub.view,rect,&body);
+            return true;
+        }
         state.select_saved_mark_at(at).unwrap_or(false)
     }
 
@@ -3167,6 +3606,14 @@ impl Controller {
             return false;
         }
         if step == 0 {
+            if state.epub_toc.is_some() {
+                state.close_epub_toc();
+                return true;
+            }
+            if state.focus_shelf.is_some() {
+                state.set_focus(false);
+                return true;
+            }
             if state.pinned_notes.is_none() {
                 return false;
             }
@@ -3587,7 +4034,7 @@ impl Controller {
             state.message("正在导出备份，请稍后退出。");
             return false;
         }
-        if state.cloud_sync_job.is_some() {
+        if state.cloud_sync_job.is_some() && !state.sync_in_background {
             state.message("坚果云传输仍在进行。完成后可以退出问间。");
             return false;
         }
@@ -3611,6 +4058,9 @@ impl Controller {
             state.message(&format!("尚未保存，请保持窗口打开。{error}"));
             return false;
         }
+        if state.reader_visible() { state.remember_pdf(); state.remember_board_position(); }
+        if let Some(q) = state.questions.as_ref() { q.remember_view(&state.store); }
+        if let Some(view)=&state.articles { view.remember(&state.store); }
         state.close_search();
         state.book_scan = None;
         state.scan.stop();
@@ -3700,7 +4150,7 @@ impl State {
         top.addSubview(&separator);
         let command = |title, action, x, w| {
             let control = button(c, title, action, rect(x, 51.0, w, 32.0));
-            appearance::toolbar_button(&control);
+            appearance::reader_action(&control);
             control.setContentTintColor(Some(&ink));
             top.addSubview(&control);
             control
@@ -3744,6 +4194,7 @@ impl State {
         search_button.setToolTip(Some(&ns("搜索本书")));
         search_button.setEnabled(false);
         let compare_button = command("对照", sel!(toggleComparison:), 477.0, 69.0);
+        compare_button.setToolTip(Some(&ns("对照阅读")));
         compare_button.setEnabled(false);
         let record = command("", sel!(openReadingActions:), 550.0, 40.0);
         record.setAccessibilityLabel(Some(&ns("阅读更多操作")));
@@ -3815,7 +4266,7 @@ impl State {
         }
         let navigation = |title, action, x, w| {
             let control = button(c, title, action, rect(x, 12.0, w, 30.0));
-            appearance::toolbar_button(&control);
+            appearance::reader_action(&control);
             control.setContentTintColor(Some(&ink));
             top.addSubview(&control);
             control
@@ -3836,11 +4287,18 @@ impl State {
             PdfChapterMenu::new(c, sel!(choosePdfChapter:), rect(425.0, 12.0, 91.0, 28.0));
         appearance::quiet_menu(&pdf_chapters.button);
         top.addSubview(&pdf_chapters.button);
-        let epub_menu = popup(c, sel!(chooseEpubChapter:), rect(176.0, 12.0, 302.0, 27.0));
-        appearance::quiet_menu(&epub_menu);
-        epub_menu.setAutoresizingMask(A::ViewWidthSizable);
-        epub_menu.setHidden(true);
-        top.addSubview(&epub_menu);
+        let type_button = navigation("Aa",sel!(showEpubStyle:), 600.0,44.0);
+        type_button.setAccessibilityLabel(Some(&ns("EPUB 排版")));
+        type_button.setToolTip(Some(&ns("字体、行距、页边距与纸张")));
+        type_button.setFont(Some(&NSFont::systemFontOfSize(16.0)));
+        let epub_toc_button = navigation("目录", sel!(toggleEpubToc:), 176.0, 208.0);
+        appearance::add_icon(&epub_toc_button, "list.bullet");
+        epub_toc_button.setAlignment(NSTextAlignment::Left);
+        if let Some(cell) = epub_toc_button.cell() {
+            cell.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        }
+        epub_toc_button.setAccessibilityLabel(Some(&ns("EPUB 目录")));
+        epub_toc_button.setHidden(true);
         let page_field = NSTextField::initWithFrame(m.alloc(), rect(56.0, 13.0, 36.0, 24.0));
         page_field.setAlignment(NSTextAlignment::Right);
         page_field.setBordered(false);
@@ -3885,7 +4343,7 @@ impl State {
             ("放大 PDF", 1, 119.0, "plus.magnifyingglass"),
         ] {
             let zoom = button(c, "", sel!(zoomPdf:), rect(x, 0.0, 32.0, 30.0));
-            appearance::toolbar_button(&zoom);
+            appearance::reader_action(&zoom);
             appearance::add_icon(&zoom, symbol);
             zoom.setContentTintColor(Some(&muted));
             zoom.setAccessibilityLabel(Some(&ns(label)));
@@ -3896,7 +4354,12 @@ impl State {
         top.addSubview(&pdf_zoom);
         let epub_page_field = NSTextField::initWithFrame(m.alloc(), page_field.frame());
         epub_page_field.setAlignment(NSTextAlignment::Center);
-        epub_page_field.setPlaceholderString(Some(&ns("页码")));
+        epub_page_field.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+            13.0, unsafe { NSFontWeightRegular },
+        )));
+        epub_page_field.setPlaceholderString(Some(&ns("跳页")));
+        epub_page_field.setFocusRingType(NSFocusRingType::None);
+        epub_page_field.setTextColor(Some(&ink));
         epub_page_field.setAccessibilityLabel(Some(&ns("EPUB 页码")));
         unsafe {
             epub_page_field.setTarget(Some(c));
@@ -3934,7 +4397,8 @@ impl State {
             (Role::Modes, &display_mode.view),
             (Role::Zoom, &pdf_zoom),
             (Role::PdfChapter, &pdf_chapters.button),
-            (Role::EpubChapter, &epub_menu),
+            (Role::EpubChapter, &epub_toc_button),
+            (Role::Appearance, &type_button),
             (Role::Ocr, &ocr_button),
         ]);
         let split = reader_header::ReadingSplit::new(m, rect(0.0, 0.0, 1180.0, 760.0));
@@ -3986,6 +4450,15 @@ impl State {
             });
         }
         left.addSubview(&reader);
+        let focus_page = NSTextField::labelWithString(&ns(""), m);
+        focus_page.setTextColor(Some(&muted));
+        focus_page.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+            11.0, unsafe { NSFontWeightRegular },
+        )));
+        focus_page.setAccessibilityLabel(Some(&ns("阅读进度")));
+        focus_page.setAlignment(NSTextAlignment::Center);
+        focus_page.setHidden(true);
+        left.addSubview(&focus_page);
         let epub_size = left.bounds().size;
         let epub_view = epub_view::Reader::new(
             c,
@@ -4019,7 +4492,8 @@ impl State {
         if let Some(image) = artwork {
             let icon = NSImageView::imageViewWithImage(&image, m);
             icon.setFrame(rect(169.0, 132.0, 40.0, 40.0));
-            icon.setContentTintColor(Some(&appearance::color(0x96afb9, 0xb0c5ce)));
+            icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            icon.setContentTintColor(Some(&appearance::color(0x6c8975, 0xb1cbb9)));
             empty.addSubview(&icon);
         }
         let shelf_empty_title = NSTextField::labelWithString(&ns("把书带进问间"), m);
@@ -4029,7 +4503,7 @@ impl State {
         shelf_empty_title.setTextColor(Some(&ink));
         empty.addSubview(&shelf_empty_title);
         let shelf_empty_caption =
-            NSTextField::labelWithString(&ns("PDF、EPUB 和扫描版 PDF 都保存在本机。"), m);
+            NSTextField::labelWithString(&ns("支持 PDF 和 EPUB，书籍保存在本机。"), m);
         shelf_empty_caption.setFrame(rect(0.0, 51.0, 376.0, 25.0));
         shelf_empty_caption.setAlignment(NSTextAlignment::Center);
         shelf_empty_caption.setFont(Some(&NSFont::systemFontOfSize(12.0)));
@@ -4038,8 +4512,8 @@ impl State {
         let import_face = appearance::bordered_surface(
             m,
             rect(134.0, 0.0, 108.0, 36.0),
-            &appearance::color(0x4e6b7c, 0x405d6d),
-            &appearance::color(0x4e6b7c, 0x405d6d),
+            &appearance::color(0x456653, 0x405f4d),
+            &appearance::color(0x456653, 0x405f4d),
             8.0,
         );
         let add = button(
@@ -4065,103 +4539,69 @@ impl State {
         board_book.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         board_book.setTextColor(Some(&muted));
         board_book.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        board_book.setFrame(rect(24.0, board_top - 43.0, 324.0, 17.0));
+        // The book name yields to the controls when the board is narrow.
+        board_book.setFrame(rect(128.0, board_top - 33.0, 224.0, 17.0));
         board_book.setAutoresizingMask(A::ViewWidthSizable | A::ViewMinYMargin);
         right.addSubview(&board_book);
-        let board_heading = NSTextField::labelWithString(&ns("阅读笔记"), m);
-        board_heading.setFont(Some(&NSFont::systemFontOfSize_weight(18.0, unsafe {
-            NSFontWeightMedium
-        })));
-        board_heading.setTextColor(Some(&ink));
-        board_heading.setFrame(rect(21.0, board_top - 72.0, 145.0, 28.0));
-        board_heading.setAutoresizingMask(A::ViewMinYMargin);
-        right.addSubview(&board_heading);
-        let hide_face = appearance::bordered_surface(
-            m,
-            rect(365.0, board_top - 49.0, 86.0, 32.0),
-            &appearance::color(0xeff3eb, 0x344239),
-            &rule,
-            6.0,
-        );
-        hide_face.setAutoresizingMask(A::ViewMinXMargin | A::ViewMinYMargin);
-        let hide_board = button(c, "收起笔记", sel!(toggleBoardPanel:), hide_face.bounds());
-        appearance::toolbar_button(&hide_board);
-        appearance::add_icon(&hide_board, "sidebar.right");
-        hide_board.setContentTintColor(Some(&muted));
-        hide_board.setAccessibilityLabel(Some(&ns("收起笔记")));
-        hide_face.addSubview(&hide_board);
-        right.addSubview(&hide_face);
-        let full_rule = appearance::surface(m, rect(0.0, board_top - 93.0, 471.0, 1.0), &rule);
-        full_rule.setAutoresizingMask(A::ViewWidthSizable | A::ViewMinYMargin);
-        right.addSubview(&full_rule);
 
         let board_menu = popup(
             c,
             sel!(chooseReadingBoard:),
-            rect(15.0, board_top - 129.0, 107.0, 26.0),
+            rect(12.0, board_top - 39.0, 112.0, 30.0),
         );
         appearance::quiet_menu(&board_menu);
-        board_menu.setContentTintColor(Some(&appearance::color(0x5a6d54, 0xaabda6)));
-        board_menu.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        board_menu.setContentTintColor(Some(&ink));
+        board_menu.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
+            NSFontWeightMedium
+        })));
         board_menu.setAutoresizingMask(A::ViewMinYMargin | A::ViewMaxXMargin);
         board_menu.setAccessibilityLabel(Some(&ns("本书笔记")));
         board_menu.addItemWithTitle(&ns("本书笔记"));
         board_menu.setEnabled(false);
         right.addSubview(&board_menu);
-        let records_button = button(
-            c,
-            "查找",
-            sel!(openBoardNotesLookup:),
-            rect(241.0, board_top - 129.0, 42.0, 26.0),
-        );
-        records_button
-            .setAutoresizingMask(A::ViewMinXMargin | A::ViewMaxXMargin | A::ViewMinYMargin);
-        records_button.setEnabled(false);
-        records_button.setAccessibilityLabel(Some(&ns("查找本书笔记")));
-        records_button.setToolTip(Some(&ns("查找本书笔记")));
-        appearance::toolbar_button(&records_button);
-        records_button.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-        records_button.setContentTintColor(Some(&appearance::color(0x5a6d54, 0xaabda6)));
-        right.addSubview(&records_button);
-        let new_board = button(
-            c,
-            "新建笔记",
-            sel!(createReadingBoard:),
-            rect(389.0, board_top - 129.0, 72.0, 26.0),
-        );
-        new_board.setAutoresizingMask(A::ViewMinXMargin | A::ViewMinYMargin);
-        appearance::toolbar_button(&new_board);
-        appearance::add_icon(&new_board, "plus");
-        new_board.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-        new_board.setContentTintColor(Some(&appearance::color(0x5a6d54, 0xaabda6)));
-        right.addSubview(&new_board);
 
-        let board_rule = appearance::surface(m, rect(17.0, board_top - 138.0, 431.0, 1.0), &rule);
-        board_rule.setAutoresizingMask(A::ViewWidthSizable | A::ViewMinYMargin);
-        right.addSubview(&board_rule);
+        let board_action = |title, symbol, action, x| {
+            let item = button(c, "", action, rect(x, board_top - 39.0, 30.0, 30.0));
+            appearance::reader_action(&item);
+            appearance::add_icon(&item, symbol);
+            item.setImagePosition(NSCellImagePosition::ImageOnly);
+            item.setContentTintColor(Some(&ink));
+            item.setToolTip(Some(&ns(title)));
+            item.setAccessibilityLabel(Some(&ns(title)));
+            item.setAutoresizingMask(A::ViewMinXMargin | A::ViewMinYMargin);
+            right.addSubview(&item);
+            item
+        };
+        let records_button = board_action("查找本书笔记", "magnifyingglass", sel!(openBoardNotesLookup:), 358.0);
+        records_button.setEnabled(false);
+        board_action("新建笔记", "square.and.pencil", sel!(createReadingBoard:), 392.0);
+        board_action("收起笔记", "sidebar.right", sel!(toggleBoardPanel:), 429.0);
+
         let board_tool = |title, action, x, width| {
-            let tool = button(c, title, action, rect(x, board_top - 172.0, width, 25.0));
-            appearance::toolbar_button(&tool);
+            let tool = button(c, title, action, rect(x, board_top - 83.0, width, 28.0));
+            appearance::reader_action(&tool);
             tool.setContentTintColor(Some(&appearance::color(0x55674e, 0xaabda6)));
             tool.setFont(Some(&NSFont::systemFontOfSize(12.0)));
             tool.setAutoresizingMask(A::ViewMinYMargin);
             right.addSubview(&tool);
             tool
         };
-        board_tool("引用选文", sel!(addExcerpt:), 15.0, 70.0);
-        board_tool("已有摘录", sel!(openBoardExcerpts:), 87.0, 70.0);
-        let board_relation = board_tool("梳理联系", sel!(openBoardConnection:), 159.0, 104.0);
-        let board_delete = board_tool("删除", sel!(deleteBoardNote:), 274.0, 64.0);
+        board_tool("引用选文", sel!(addExcerpt:), 13.0, 61.0);
+        board_tool("已有摘录", sel!(openBoardExcerpts:), 76.0, 61.0);
+        let board_relation = board_tool("梳理联系", sel!(openBoardConnection:), 138.0, 70.0);
+        let board_delete = board_tool("", sel!(deleteBoardNote:), 434.0, 28.0);
+        board_delete.setAutoresizingMask(A::ViewMinXMargin | A::ViewMinYMargin);
+        board_delete.setToolTip(Some(&ns("删除本篇笔记")));
         appearance::add_icon(&board_delete, "trash");
         board_delete.setAccessibilityLabel(Some(&ns("删除本篇笔记")));
         board_delete.setHidden(true);
 
         let board_fields_rule =
-            appearance::surface(m, rect(17.0, board_top - 183.0, 431.0, 1.0), &rule);
+            appearance::surface(m, rect(17.0, board_top - 96.0, 431.0, 1.0), &rule);
         board_fields_rule.setAutoresizingMask(A::ViewWidthSizable | A::ViewMinYMargin);
         right.addSubview(&board_fields_rule);
         let board_title =
-            NSTextField::initWithFrame(m.alloc(), rect(17.0, board_top - 238.0, 431.0, 40.0));
+            NSTextField::initWithFrame(m.alloc(), rect(17.0, board_top - 147.0, 431.0, 32.0));
         board_title.setBordered(false);
         board_title.setDrawsBackground(false);
         board_title.setFocusRingType(NSFocusRingType::None);
@@ -4213,7 +4653,7 @@ impl State {
 
         let scroll = NSScrollView::initWithFrame(
             m.alloc(),
-            rect(16.0, 53.0, 437.0, (board_top - 307.0).max(1.0)),
+            rect(16.0, 53.0, 437.0, (board_top - 204.0).max(1.0)),
         );
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
@@ -4241,8 +4681,9 @@ impl State {
         let status = NSTextField::labelWithString(&ns(""), m);
         status.setFont(Some(&NSFont::systemFontOfSize(12.0)));
         status.setTextColor(Some(&muted));
-        status.setFrame(rect(20.0, 5.0, 200.0, 17.0));
-        status.setAutoresizingMask(A::ViewMaxXMargin | A::ViewMaxYMargin);
+        status.setFrame(rect(12.0, 20.0, 238.0, 17.0));
+        status.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        status.setAutoresizingMask(A::ViewWidthSizable | A::ViewMaxYMargin);
         right.addSubview(&status);
 
         let selection_actions =
@@ -4317,9 +4758,16 @@ impl State {
                 Some(&reader),
             );
             epub_view.observe_selection(c);
+            // The reader can move between the library and the main window.
             NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
                 c,
-                sel!(epubScrolled:),
+                sel!(epubResizeEnded:),
+                Some(NSWindowDidEndLiveResizeNotification),
+                None,
+            );
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                c,
+                sel!(epubViewportResized:),
                 Some(NSViewFrameDidChangeNotification),
                 Some(&epub_view.view),
             );
@@ -4329,6 +4777,8 @@ impl State {
             root: root.to_owned(),
             window,
             reader_workspace: root_view.clone(),
+            focus_shelf: None,
+            focus_page,
             reader_header: top,
             shelf_empty_title,
             shelf_empty_caption,
@@ -4337,6 +4787,7 @@ impl State {
             zotero_overlay: None,
             workspace_split: split,
             reading_shelf,
+            shelf_lookup: None,
             reading_folders: None,
             board_panel: right,
             board_button,
@@ -4363,6 +4814,7 @@ impl State {
             process_note_button,
             process_note_face,
             empty_reader_header,
+            trail: navigation::Trail::default(),
             pdf_zoom_mode: PdfZoomMode::Width,
             pdf_zoom_menu,
             editor,
@@ -4382,7 +4834,9 @@ impl State {
             facing_scan_next: None,
             pdf_chapters,
             pdf_zoom,
-            epub_menu,
+            epub_toc_button,
+            epub_toc: None,
+            epub_toc_folded: HashSet::new(),
             epub_page_field,
             epub_page_kind,
             epub_view,
@@ -4405,6 +4859,12 @@ impl State {
             backup_job: None,
             cloud_sync_job: None,
             cloud_sync_status: "资料保存在本机".into(),
+            sync_schedule: crate::sync_schedule::Schedule::load(root),
+            sync_generation: None,
+            sync_in_background: false,
+            update_job: None,
+            oss_backup_job: None,
+            plugin_market_job: None,
             pdf_export_job: None,
             recovery: None,
             shelf: None,
@@ -4605,8 +5065,7 @@ impl State {
             book.author.clone_from(&updated.author);
             book.folder = updated.folder;
             book.finished = updated.finished;
-            self.board_book
-                .setStringValue(&ns(&format!("《{}》", book.title)));
+            Self::display_reading_title(&self.board_book, &self.books_menu, &book.title);
         }
         if let Some(book) = &mut self.compare.book
             && let Some(updated) = self.books.iter().find(|updated| updated.id == book.id)
@@ -4788,6 +5247,13 @@ impl State {
         Ok(())
     }
 
+    fn display_reading_title(label: &NSTextField, menu: &NSPopUpButton, title: &str) {
+        let full = ns(&format!("《{title}》"));
+        label.setStringValue(&full);
+        label.setToolTip(Some(&full));
+        menu.setToolTip(Some(&full));
+    }
+
     fn reload_board_menu(&self) -> Result<()> {
         self.board_menu.removeAllItems();
         self.board_delete
@@ -4858,6 +5324,7 @@ impl State {
         if crate::reading_boards::active(&self.store.db, &book.id)? == id {
             return Ok(());
         }
+        self.remember_board_position();
         self.load_reading_board(mtm, id)
     }
 
@@ -4881,7 +5348,7 @@ impl State {
         self.editor.setAllowsUndo(false);
         self.editor.storage().setAttributedString(&text);
         self.editor.setAllowsUndo(true);
-        self.editor.setSelectedRange(NSRange::new(0, 0));
+        self.restore_board_caret(id);
         self.reload_board_menu()?;
         self.message(if board.is_draft {
             "已恢复草稿"
@@ -4959,14 +5426,8 @@ impl State {
         self.compare.clear_selection();
         self.margin.invalidate();
         self.compare_margin.invalidate();
-        if let (Some(session), Some(book)) = (&mut self.epub, &self.current) {
-            let offset = self.epub_view.scroll_offset();
-            let chapter = session.book.chapter(session.chapter)?;
-            self.epub_view.display(
-                &chapter,
-                &self.store.page_highlights(&book.id, session.chapter)?,
-                offset,
-            );
+        if let (Some(session), Some(book)) = (&self.epub, &self.current) {
+            self.epub_view.replace_highlights(&self.store.page_highlights(&book.id, session.chapter)?);
         } else if let (Some(document), Some(book)) = (&self.document, &self.current) {
             let viewport = pdf::Viewport::capture(&self.reader);
             let pages = unsafe { self.reader.visiblePages() };
@@ -5026,6 +5487,7 @@ impl State {
     }
 
     fn toggle_reading_folders(&mut self, owner: &Controller) -> Result<()> {
+        self.close_epub_toc();
         if self.reading_folders.is_some() {
             self.close_reading_folders();
             return Ok(());
@@ -5073,24 +5535,28 @@ impl State {
 
     fn refresh_shelf_rail(&mut self, owner: &Controller) -> Result<()> {
         let (_, _, query) = self.reading_shelf.filter();
-        let query = query.trim().to_lowercase();
-        let mut found = Vec::new();
-        if !query.is_empty() {
-            let mut search = self.store.db.prepare_cached(
-                "SELECT book_id FROM reading_boards WHERE instr(lower(title),?1)>0 OR instr(lower(COALESCE(draft,body)),?1)>0
-                 UNION SELECT book_id FROM marks WHERE instr(lower(quote),?1)>0
-                 UNION SELECT book_id FROM boards WHERE instr(lower(body),?1)>0"
-            )?;
-            found = search
-                .query_map([query], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+        let text = query.trim().to_lowercase();
+        self.shelf_lookup.take();
+        if !text.is_empty() {
+            self.shelf_lookup = Some(shelf_lookup::Job::start(&self.root, text)?);
+            return Ok(());
         }
+        self.apply_shelf_matches(owner, &[])
+    }
+
+    fn poll_shelf_matches(&mut self, owner: &Controller) -> Result<()> {
+        let Some(job) = &self.shelf_lookup else { return Ok(()) };
+        let Some(found) = job.poll() else { return Ok(()) };
+        let current = self.reading_shelf.filter().2.trim().to_lowercase() == job.text;
+        self.shelf_lookup = None;
+        if current { self.apply_shelf_matches(owner, &found?)?; }
+        Ok(())
+    }
+
+    fn apply_shelf_matches(&mut self, owner: &Controller, found: &[String]) -> Result<()> {
         self.reading_shelf.reload(
-            owner,
-            &self.books,
-            &self.store.book_folders()?,
-            self.current.as_ref().map(|book| book.id.as_str()),
-            &found,
+            owner, &self.books, &self.store.book_folders()?,
+            self.current.as_ref().map(|book| book.id.as_str()), found,
         );
         Ok(())
     }
@@ -5217,6 +5683,7 @@ impl State {
         if !visible {
             self.flush_draft()?;
             self.close_preview();
+            self.remember_board_position();
             self.board_width = self.board_panel.frame().size.width.max(280.0);
         }
         self.board_panel.setHidden(!visible);
@@ -5224,13 +5691,19 @@ impl State {
         self.workspace_split.setNeedsDisplay(true);
         if visible {
             self.place_board(self.board_width);
+        } else if let Some(reading) = self.workspace_split.arrangedSubviews().firstObject() {
+            reading.setFrame(self.workspace_split.bounds());
         }
+        self.reader_workspace.layoutSubtreeIfNeeded();
+        self.epub_view.set_writing(visible);
         self.sync_board_button();
         if let Some(page) = primary_page {
             self.layout_pdf_view(page);
         }
         if let Some(offset) = primary_offset {
+            self.layout_epub_body();
             self.epub_view.scroll_to(offset);
+            self.update_epub_page_field();
         } else if let Some(page) = primary_page
             && self.reader_page() != Some(page)
         {
@@ -5269,7 +5742,9 @@ impl State {
         use crate::reader_header::PdfLayout;
         let pane = self.primary_pane.bounds().size;
         let width = (pane.width - 80.0 - self.process_margin_reserved(false)).max(1.0);
-        let height = (pane.height - 35.0).max(1.0);
+        let focus = self.focus_shelf.is_some();
+        let footer = if focus { 32.0 } else { 0.0 };
+        let height = (pane.height - footer - if focus { 18.0 } else { 35.0 }).max(1.0);
         let Some(document) = &self.document else {
             return;
         };
@@ -5339,7 +5814,12 @@ impl State {
                 }
             }
         }
-        let frame = rect(37.0, height - view_height, width, view_height);
+        let frame = rect(37.0, height - view_height + footer, width, view_height);
+        if focus {
+            self.focus_page.setFrame(rect(frame.origin.x, 7., width, 18.));
+            self.focus_number(index);
+        }
+        self.focus_page.setHidden(!focus);
         if self.reader.frame() != frame {
             self.reader.setFrame(frame);
         }
@@ -5365,6 +5845,7 @@ impl State {
         if step == 0 {
             return self.set_pdf_zoom_mode(PdfZoomMode::Width);
         }
+        let position = unsafe { self.reader.currentDestination() };
         unsafe {
             match step {
                 -1 if self.reader.canZoomOut() => self.reader.zoomOut(None),
@@ -5372,12 +5853,20 @@ impl State {
                 _ => return Ok(()),
             }
         }
-        self.apply_pdf_zoom_mode(page, PdfZoomMode::Custom)
+        self.apply_pdf_zoom_mode(page, PdfZoomMode::Custom)?;
+        if let Some(position) = position {
+            unsafe { self.reader.goToDestination(&position); }
+        }
+        Ok(())
     }
 
     fn set_pdf_zoom_mode(&mut self, mode: PdfZoomMode) -> Result<()> {
         if let Some(page) = self.reader_page() {
+            let position = unsafe { self.reader.currentDestination() };
             self.apply_pdf_zoom_mode(page, mode)?;
+            if let Some(position) = position {
+                unsafe { self.reader.goToDestination(&position); }
+            }
         }
         Ok(())
     }
@@ -5558,7 +6047,9 @@ impl State {
             .cloned()
             .ok_or("找不到刚导入的书。")?;
         self.open_book(book, owner.mtm())?;
-        self.refresh_shelf_rail(owner)?;
+        if self.reader_visible() {
+            self.refresh_shelf_rail(owner)?;
+        }
         self.present_reader(owner)?;
         self.select_current();
         Ok(())
@@ -5585,6 +6076,13 @@ impl State {
         source: PathBuf,
         destination: PathBuf,
     ) -> Result<()> {
+        self.check_recovery_target(&destination)?;
+        self.recovery
+            .get_or_insert_with(|| Recovery::new(owner))
+            .start(source, destination)
+    }
+
+    fn check_recovery_target(&self, destination: &Path) -> Result<()> {
         let parent = destination
             .parent()
             .ok_or("请选择恢复位置。")?
@@ -5592,9 +6090,7 @@ impl State {
         if parent.starts_with(self.root.canonicalize()?) {
             return Err("请选择当前资料库之外的新文件夹。".into());
         }
-        self.recovery
-            .get_or_insert_with(|| Recovery::new(owner))
-            .start(source, destination)
+        Ok(())
     }
 
     fn open_library(&mut self, owner: &Controller, path: &Path) -> Result<()> {
@@ -5633,14 +6129,48 @@ impl State {
             Action::Push => {
                 self.collect_flags(owner);
                 self.flush_library(owner)?;
+                self.sync_generation = Some(crate::sync_schedule::Generation::read(&self.store)?);
                 "正在上传本机资料…"
             }
-            Action::Pull(_) => "正在下载云端资料…",
+            Action::Review => "正在读取云端版本…",
+            Action::Pull(_) | Action::PullVersion(_, _) => "正在下载云端资料…",
         };
-        self.cloud_sync_job = Some(crate::native_sync::start(self.root.clone(), request)?);
+        match crate::native_sync::start(self.root.clone(), request) {
+            Ok(job) => self.cloud_sync_job = Some(job),
+            Err(error) => {
+                self.sync_generation = None;
+                return Err(error);
+            }
+        }
         self.cloud_sync_status = status.into();
         self.message(status);
         Ok(())
+    }
+
+    fn poll_sync_schedule(&mut self, owner: &Controller) {
+        use crate::native_sync::{self, Action};
+        use crate::sync_schedule::Generation;
+        if owner.ivars().smoke.borrow().is_some()
+            || self.cloud_sync_job.is_some()
+            || !self.sync_schedule.due(Instant::now())
+        {
+            return;
+        }
+        let result = (|| -> Result<()> {
+            self.collect_flags(owner);
+            self.flush_library(owner)?;
+            let generation = Generation::read(&self.store)?;
+            if self.sync_schedule.changed(generation) {
+                self.cloud_sync_job = Some(native_sync::start_saved(self.root.clone(), Action::Push)?);
+                self.sync_generation = Some(generation);
+                self.sync_in_background = true;
+                self.cloud_sync_status = "正在自动上传本机资料…".into();
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.cloud_sync_status = error.to_string();
+        }
     }
 
     fn poll_cloud_sync(&mut self, owner: &Controller) {
@@ -5655,7 +6185,59 @@ impl State {
             }
         };
         self.cloud_sync_job = None;
-        self.report_cloud_sync(owner, result);
+        if let Some(generation) = self.sync_generation.take() {
+            if result.as_ref().is_ok_and(|report| report.uploaded) {
+                let _ = crate::local_ui::save(&self.root, "upload", &crate::store::clock_ms());
+            }
+            self.sync_schedule.finished(generation, result.as_ref().map(|_| ()).map_err(String::as_str));
+        } else if let Err(error) = &result {
+            self.sync_schedule.note_throttling(error);
+        }
+        if std::mem::take(&mut self.sync_in_background) {
+            self.cloud_sync_status = match result {
+                Ok(report) => report.message,
+                Err(error) => format!("自动同步暂缓 · {error}"),
+            };
+        } else {
+            self.report_cloud_sync(owner, result);
+        }
+    }
+
+    fn choose_cloud_version(&mut self, owner: &Controller, versions: Vec<crate::native_sync::CloudVersion>) {
+        if versions.is_empty() {
+            self.update_alert(owner, "尚无云端资料", "上传资料后，可以在这里查看版本。");
+            return;
+        }
+        let alert = NSAlert::new(owner.mtm());
+        alert.setMessageText(&ns("查看云端版本"));
+        alert.setInformativeText(&ns("选择要核对的一份版本，下载到新的本机目录。"));
+        let choices = NSPopUpButton::initWithFrame_pullsDown(owner.mtm().alloc(),
+            rect(0.0, 0.0, 300.0, 27.0), false);
+        for version in &versions {
+            let base = if version.matches_local_base { " · 本机上次同步的版本" } else { "" };
+            choices.addItemWithTitle(&ns(&format!("{} · {} 本书{base}", &version.id[..12], version.books)));
+        }
+        alert.setAccessoryView(Some(&choices));
+        alert.addButtonWithTitle(&ns("下载副本…"));
+        alert.addButtonWithTitle(&ns("取消"));
+        if alert.runModal() != NSAlertFirstButtonReturn { return; }
+        let Some(version) = versions.get(choices.indexOfSelectedItem() as usize) else { return; };
+        let panel = NSSavePanel::savePanel(owner.mtm());
+        panel.setNameFieldStringValue(&ns("问间云端资料副本"));
+        if panel.runModal() != NSModalResponseOK { return; }
+        let Some(path) = panel.URL().and_then(|url| url.path()) else { return; };
+        let destination = PathBuf::from(path.to_string());
+        let result = self.check_recovery_target(&destination).and_then(|()| {
+            crate::native_sync::start_saved(self.root.clone(),
+                crate::native_sync::Action::PullVersion(destination, version.id.clone()))
+        });
+        match result {
+            Ok(job) => {
+                self.cloud_sync_job = Some(job);
+                self.cloud_sync_status = "正在下载云端版本…".into();
+            }
+            Err(error) => self.report_cloud_sync(owner, Err(error.to_string())),
+        }
     }
 
     fn report_cloud_sync(
@@ -5663,6 +6245,14 @@ impl State {
         owner: &Controller,
         result: std::result::Result<crate::native_sync::Report, String>,
     ) {
+        let mut result = result;
+        if let Ok(report) = &mut result
+            && let Some(versions) = report.versions.take()
+        {
+            self.cloud_sync_status = report.message.clone();
+            self.choose_cloud_version(owner, versions);
+            return;
+        }
         let window = self
             .questions
             .as_ref()
@@ -5688,6 +6278,210 @@ impl State {
         }
         alert.addButtonWithTitle(&ns("好"));
         alert.beginSheetModalForWindow_completionHandler(window, None);
+    }
+
+    fn poll_plugin_market(&mut self, owner: &Controller) {
+        use crate::plugins::{self, MarketOutcome};
+        let Some(job) = &self.plugin_market_job else { return; };
+        let result = match job.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("插件市场请求已中断。".into()),
+        };
+        self.plugin_market_job = None;
+        match result {
+            Ok(MarketOutcome::Catalog(entries)) if entries.is_empty() => {
+                self.update_alert(owner, "暂未有适用的市场插件", "可以从本机安装外部工具接入包。");
+            }
+            Ok(MarketOutcome::Catalog(entries)) => {
+                let m = owner.mtm();
+                let alert = NSAlert::new(m);
+                alert.setMessageText(&ns("插件市场"));
+                alert.setInformativeText(&ns("选择插件查看作者、权限和打开的网址。"));
+                let choices = NSPopUpButton::initWithFrame_pullsDown(m.alloc(),
+                    rect(0.0, 0.0, 310.0, 27.0), false);
+                for (index, entry) in entries.iter().enumerate() {
+                    choices.addItemWithTitle(&ns(&format!("{} · {} · {}", index + 1, entry.name, entry.author)));
+                }
+                alert.setAccessoryView(Some(&choices));
+                alert.addButtonWithTitle(&ns("查看接入包"));
+                alert.addButtonWithTitle(&ns("关闭"));
+                if alert.runModal() != NSAlertFirstButtonReturn { return; }
+                let Some(entry) = entries.into_iter().nth(choices.indexOfSelectedItem() as usize) else { return; };
+                match plugins::browse_market(Some(entry)) {
+                    Ok(job) => self.plugin_market_job = Some(job),
+                    Err(error) => self.update_alert(owner, "无法下载插件", &error.to_string()),
+                }
+            }
+            Ok(MarketOutcome::Preview(bytes, entry)) => {
+                let result = plugins::install_market(owner.mtm(), &self.root, &bytes, &entry).and_then(|installed| {
+                    if installed {
+                        self.reload_board_menu()?;
+                        if let Some(view) = &mut self.questions {
+                            view.show_preference(owner, &self.store, crate::workspace_settings::Preference::Plugins)?;
+                        }
+                    }
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    self.update_alert(owner, "无法安装插件", &error.to_string());
+                }
+            }
+            Err(error) => self.update_alert(owner, "插件市场暂不可用", &error),
+        }
+    }
+
+    fn oss_connection_form(&self, owner: &Controller) -> Result<Option<crate::oss_backup::Config>> {
+        let saved = crate::oss_backup::load()?;
+        let alert = NSAlert::new(owner.mtm());
+        alert.setMessageText(&ns("连接阿里云 OSS"));
+        alert.setInformativeText(&ns("连接会保存到 macOS 钥匙串。请选择可访问私有 Bucket 的 AccessKey。"));
+        let m = owner.mtm();
+        let form = NSView::initWithFrame(m.alloc(), rect(0.0, 0.0, 345.0, 126.0));
+        let fields = ["地域 ID（例如 cn-hangzhou）", "Bucket 名称", "AccessKey ID"];
+        let inputs = std::array::from_fn::<_, 3, _>(|i| {
+            let field = NSTextField::initWithFrame(m.alloc(), rect(0.0, 99.0 - i as f64 * 32.0, 345.0, 25.0));
+            field.setAccessibilityLabel(Some(&ns(fields[i])));
+            field.setPlaceholderString(Some(&ns(fields[i])));
+            form.addSubview(&field);
+            field
+        });
+        let [region, bucket, access_id] = inputs;
+        if let Some(saved) = &saved {
+            region.setStringValue(&ns(&saved.region));
+            bucket.setStringValue(&ns(&saved.bucket));
+            access_id.setStringValue(&ns(&saved.access_id));
+        }
+        let secret = NSSecureTextField::initWithFrame(m.alloc(), rect(0.0, 3.0, 345.0, 25.0));
+        secret.setAccessibilityLabel(Some(&ns("AccessKey Secret")));
+        secret.setPlaceholderString(Some(&ns(if saved.is_some() {
+            "AccessKey Secret（留空沿用）"
+        } else {
+            "AccessKey Secret"
+        })));
+        form.addSubview(&secret);
+        alert.setAccessoryView(Some(&form));
+        alert.addButtonWithTitle(&ns("验证并保存"));
+        alert.addButtonWithTitle(&ns("取消"));
+        if alert.runModal() != NSAlertFirstButtonReturn { return Ok(None); }
+        let mut password = secret.stringValue().to_string().trim().to_string();
+        secret.setStringValue(&ns(""));
+        let access_id = access_id.stringValue().to_string().trim().to_string();
+        if password.is_empty()
+            && let Some(saved) = saved.filter(|saved| saved.access_id == access_id)
+        {
+            password = saved.secret;
+        }
+        Ok(Some(crate::oss_backup::Config {
+            region: region.stringValue().to_string().trim().into(),
+            bucket: bucket.stringValue().to_string().trim().into(),
+            access_id,
+            secret: password,
+        }))
+    }
+
+    fn start_oss_backup(&mut self, owner: &Controller, action: crate::oss_backup::Action) {
+        match crate::oss_backup::start(self.root.clone(), action) {
+            Ok(job) => self.oss_backup_job = Some(job),
+            Err(error) => self.update_alert(owner, "无法启动 OSS 操作", &error.to_string()),
+        }
+    }
+
+    fn poll_oss_backup(&mut self, owner: &Controller) {
+        use crate::oss_backup::Outcome;
+        let Some(job) = &self.oss_backup_job else { return; };
+        let result = match job.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("OSS 操作已中断。".into()),
+        };
+        self.oss_backup_job = None;
+        match result {
+            Ok(Outcome::Connected) => self.update_alert(owner, "已连接阿里云 OSS", "可以创建备份或查看已有备份。"),
+            Ok(Outcome::Saved(books)) => self.update_alert(owner, "OSS 备份已完成", &format!("已备份资料库与 {books} 本书。")),
+            Ok(Outcome::Restored(books, path)) => self.update_alert(owner, "OSS 备份已恢复",
+                &format!("已恢复 {books} 本书。可通过「打开本地资料库」查看。
+{}", path.display())),
+            Ok(Outcome::Listed(entries)) => self.choose_oss_backup(owner, entries),
+            Err(error) => self.update_alert(owner, "OSS 操作未完成", &error),
+        }
+    }
+
+    fn choose_oss_backup(&mut self, owner: &Controller, entries: Vec<crate::oss_backup::Entry>) {
+        if entries.is_empty() {
+            self.update_alert(owner, "OSS 里暂无 Rust 版备份", "可以先用「创建备份」上传一份。");
+            return;
+        }
+        let m = owner.mtm();
+        let alert = NSAlert::new(m);
+        alert.setMessageText(&ns("从 OSS 恢复备份"));
+        alert.setInformativeText(&ns("选择一份备份，恢复到新的本机资料库。列表时间以 UTC 显示。"));
+        let choices = NSPopUpButton::initWithFrame_pullsDown(m.alloc(), rect(0.0, 0.0, 290.0, 27.0), false);
+        for (index, entry) in entries.iter().enumerate() {
+            choices.addItemWithTitle(&ns(&format!("{} · {}", index + 1, entry.label)));
+        }
+        alert.setAccessoryView(Some(&choices));
+        alert.addButtonWithTitle(&ns("恢复…"));
+        alert.addButtonWithTitle(&ns("取消"));
+        if alert.runModal() != NSAlertFirstButtonReturn { return; }
+        let Some(entry) = entries.into_iter().nth(choices.indexOfSelectedItem() as usize) else { return; };
+        let panel = NSSavePanel::savePanel(m);
+        panel.setNameFieldStringValue(&ns("问间 OSS 资料副本"));
+        if panel.runModal() != NSModalResponseOK { return; }
+        let Some(path) = panel.URL().and_then(|url| url.path()) else { return; };
+        let path = PathBuf::from(path.to_string());
+        if let Err(error) = self.check_recovery_target(&path) {
+            self.update_alert(owner, "无法恢复 OSS 备份", &error.to_string());
+            return;
+        }
+        self.start_oss_backup(owner, crate::oss_backup::Action::Restore(entry, path));
+    }
+
+    fn update_alert(&self, owner: &Controller, title: &str, detail: &str) {
+        let alert = NSAlert::new(owner.mtm());
+        alert.setMessageText(&ns(title));
+        alert.setInformativeText(&ns(detail));
+        alert.addButtonWithTitle(&ns("好"));
+        let window = self.questions.as_ref().map(|questions| &*questions.window)
+            .unwrap_or(self.window.as_super());
+        alert.beginSheetModalForWindow_completionHandler(window, None);
+    }
+
+    fn poll_update(&mut self, owner: &Controller) {
+        use crate::laptop_update::{self, Outcome};
+        let Some(job) = &self.update_job else { return; };
+        let result = match job.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("更新任务已中断。".into()),
+        };
+        self.update_job = None;
+        match result {
+            Ok(Outcome::Checked(None)) => {
+                self.update_alert(owner, "问间已是最新版本", crate::laptop_update::DISPLAY_VERSION);
+            }
+            Ok(Outcome::Checked(Some(update))) => {
+                let alert = NSAlert::new(owner.mtm());
+                alert.setMessageText(&ns(&format!("发现问间 {}", update.tag)));
+                alert.setInformativeText(&ns("下载后会校验安装包。请在 Finder 中解压，再将新版放入「应用程序」。"));
+                alert.addButtonWithTitle(&ns("下载并校验"));
+                alert.addButtonWithTitle(&ns("稍后"));
+                if alert.runModal() != NSAlertFirstButtonReturn { return; }
+                let panel = NSSavePanel::savePanel(owner.mtm());
+                panel.setNameFieldStringValue(&ns(&update.file));
+                if panel.runModal() != NSModalResponseOK { return; }
+                let Some(path) = panel.URL().and_then(|url| url.path()) else { return; };
+                match laptop_update::download(update, PathBuf::from(path.to_string())) {
+                    Ok(job) => self.update_job = Some(job),
+                    Err(error) => self.update_alert(owner, "无法下载更新", &error.to_string()),
+                }
+            }
+            Ok(Outcome::Downloaded(path)) => self.update_alert(owner, "安装包已下载并通过校验",
+                &format!("{}
+
+请先退出问间，在 Finder 中解压，再将新版放入「应用程序」。", path.display())),
+            Err(error) => self.update_alert(owner, "更新检查或下载未完成", &error),
+        }
     }
 
     fn poll_pdf_export(&mut self) {
@@ -5728,6 +6522,8 @@ impl State {
         }
         self.flush_draft()?;
         self.persist_position()?;
+        self.remember_pdf();
+        self.remember_board_position();
         self.compare.persist(&self.store)?;
         self.hide_selection_actions();
         (book.page, book.offset) = self.store.reading_position(&book.id)?;
@@ -5740,8 +6536,8 @@ impl State {
                 if let Some((id, cached)) = &mut self.recent_epub
                     && *id == book.id
                 {
-                    let index = book.page.min(cached.book.chapters.len() - 1);
-                    let mut chapter = cached.book.chapter(index)?;
+                    let (index, mut chapter) = cached.book.opening_chapter(book.page)?;
+                    if index != book.page { book.offset = 0; }
                     let marks = self.store.page_highlights(&book.id, index)?;
                     let (_, mut session) = self.recent_epub.take().unwrap();
                     session.chapter = index;
@@ -5750,14 +6546,14 @@ impl State {
                 } else {
                     let mut epub = Publication::open(&path)?;
                     self.store.remember_epub_chapters(&book.id, &epub)?;
-                    let index = book.page.min(epub.chapters.len() - 1);
-                    let mut chapter = epub.chapter(index)?;
+                    let (index, mut chapter) = epub.opening_chapter(book.page)?;
+                    if index != book.page { book.offset = 0; }
                     let marks = self.store.page_highlights(&book.id, index)?;
                     let session = EpubSession {
                         book: epub,
                         chapter: index,
                         fragments: std::mem::take(&mut chapter.fragments),
-                        pages: match epub_pages::Job::start(path) {
+                        pages: match epub_pages::Job::start(path, &self.root) {
                             Ok(job) => EpubPagination::Indexing(job),
                             Err(_) => EpubPagination::Unavailable(
                                 "无法整理页码，可以使用目录跳转。".into(),
@@ -5787,7 +6583,13 @@ impl State {
         {
             self.recent_epub = Some((previous.id.clone(), session));
         }
+        self.trail = navigation::Trail::default();
         self.current = Some(book.clone());
+        if let Some(width) = crate::local_ui::load::<f64>(&self.root, &format!("width-{}",book.id))
+            .filter(|v| v.is_finite() && (220.0..=8192.0).contains(v)) {
+            self.board_width = width;
+            if !self.compare.attached() { self.place_board(self.board_width); }
+        }
         self.compare_active = false;
         if self
             .compare
@@ -5801,14 +6603,17 @@ impl State {
         self.search_button.setEnabled(true);
         self.compare_button.setEnabled(true);
         let is_epub = book.format == BookFormat::Epub;
+        self.reader_header.set_epub(is_epub);
         self.reader.setHidden(is_epub);
+        self.focus_page.setHidden(is_epub || self.focus_shelf.is_none());
         self.page_field.setHidden(is_epub);
         self.pdf_page_total.setHidden(is_epub);
         self.pdf_zoom.setHidden(is_epub);
         self.display_mode.view.setHidden(is_epub);
         self.ocr_button.setHidden(is_epub);
         self.ocr_button.setEnabled(!is_epub);
-        self.epub_menu.setHidden(!is_epub);
+        self.close_epub_toc();
+        self.epub_toc_button.setHidden(!is_epub);
         self.epub_page_field.setHidden(!is_epub);
         self.epub_page_kind.setHidden(!is_epub);
         match content {
@@ -5818,14 +6623,17 @@ impl State {
                 self.pdf_page_total
                     .setStringValue(&ns(&format!("/ {}", unsafe { document.pageCount() })));
                 self.document = Some(document);
-                self.layout_pdf_view(book.page);
+                self.resume_pdf(&book);
             }
             OpenedBook::Epub(session, chapter, marks) => {
                 self.document = None;
+                self.epub_toc_folded = session.book.toc.windows(2).enumerate()
+                    .filter_map(|(i, pair)| (pair[1].depth > pair[0].depth).then_some(i))
+                    .collect();
                 self.epub = Some(*session);
                 self.epub_view.view.setHidden(false);
+                self.epub_view.style.set(crate::local_ui::load::<epub_view::Preferences>(&self.root,&format!("type-{}",book.id)).unwrap_or_default().normalized());
                 self.epub_view.display(&chapter, &marks, book.offset);
-                self.update_epub_menu();
                 self.update_epub_page_field();
             }
         }
@@ -5834,18 +6642,21 @@ impl State {
         self.editor.setAllowsUndo(false);
         self.editor.storage().setAttributedString(&text);
         self.editor.setAllowsUndo(true);
-        self.editor.setSelectedRange(NSRange::new(0, 0));
-        self.board_book
-            .setStringValue(&ns(&format!("《{}》", book.title)));
+        self.restore_board_caret(crate::reading_boards::active(&self.store.db,&book.id)?);
+        self.apply_reader_theme();
+        Self::display_reading_title(&self.board_book, &self.books_menu, &book.title);
         self.reload_board_menu()?;
         self.select_current();
         self.reload_pdf_chapters()?;
         self.update_page()?;
-        self.message(if board.is_draft {
+        let notice = if crate::last_reading::save(&self.root, &book.id).is_err() {
+            "未能记录本次阅读位置"
+        } else if board.is_draft {
             "已恢复草稿"
         } else {
             ""
-        });
+        };
+        self.message(notice);
         Ok(())
     }
 
@@ -5944,38 +6755,68 @@ impl State {
         Ok(())
     }
 
-    fn update_epub_menu(&self) {
-        self.epub_menu.removeAllItems();
-        let Some(current) = &self.epub else {
-            return;
-        };
-        let title = &current.book.chapters[current.chapter].title;
-        self.epub_menu
-            .addItemWithTitle(&ns(&format!("目录 · {title}")));
-        for (index, entry) in current.book.toc.iter().enumerate() {
-            let label = format!("{}{}  {}", "  ".repeat(entry.depth), index + 1, entry.title);
-            self.epub_menu.addItemWithTitle(&ns(&label));
+    fn update_epub_toc_button(&self) {
+        if let Some(current) = &self.epub {
+            let title = current.book.current_title(
+                current.chapter, &current.fragments, self.epub_view.scroll_offset(),
+            );
+            if self.epub_toc_button.toolTip().is_some_and(|t| *t == *ns(title)) {
+                return;
+            }
+            self.epub_toc_button.setToolTip(Some(&ns(title)));
+            self.epub_toc_button.setTitle(&ns(&format!("目录 · {title}")));
         }
-        self.epub_menu.selectItemAtIndex(0);
-        self.epub_menu.setToolTip(Some(&ns(title)));
     }
 
-    fn choose_chapter(&mut self) -> Result<()> {
-        let selection = self.epub_menu.indexOfSelectedItem();
-        self.epub_menu.selectItemAtIndex(0);
-        if let Some(entry) = (selection >= 1)
-            .then(|| {
-                self.epub
-                    .as_ref()?
-                    .book
-                    .toc
-                    .get(selection as usize - 1)
-                    .cloned()
-            })
-            .flatten()
-        {
-            self.load_epub_chapter(entry.chapter, entry.fragment.as_deref())?;
+    fn place_epub_toc(&self) {
+        if let Some(drawer) = &self.epub_toc {
+            let size = self.reader_workspace.bounds().size;
+            drawer.place(size.width, size.height, self.workspace_split.frame().origin.x);
         }
+    }
+
+    fn toggle_epub_toc(&mut self, owner: &Controller) {
+        if self.epub_toc.is_some() {
+            self.close_epub_toc();
+            return;
+        }
+        if self.epub.is_none() {
+            return;
+        }
+        self.close_reading_folders();
+        owner.close_navigation();
+        let drawer = crate::epub_toc::Drawer::new(owner);
+        crate::reader_controls::shadow(&drawer.view);
+        self.reader_workspace.addSubview(&drawer.view);
+        self.epub_toc = Some(drawer);
+        self.place_epub_toc();
+        self.refresh_epub_toc(owner, true);
+    }
+
+    fn close_epub_toc(&mut self) {
+        if let Some(drawer) = self.epub_toc.take() {
+            drawer.view.removeFromSuperview();
+        }
+    }
+
+    fn refresh_epub_toc(&mut self, owner: &Controller, reveal: bool) {
+        let (Some(drawer), Some(session)) = (&self.epub_toc, &self.epub) else { return; };
+        let entries = &session.book.toc;
+        let at = self.epub_view.scroll_offset();
+        let selected = session.book.current_entry(session.chapter, &session.fragments, at);
+        if reveal && let Some(i) = selected {
+            crate::epub_toc::unfold_active(entries, i, &mut self.epub_toc_folded);
+        }
+        drawer.reload(owner, entries, &self.epub_toc_folded, selected, reveal);
+    }
+
+    fn jump_epub_toc(&mut self, index: usize) -> Result<()> {
+        let Some(entry) = self.epub.as_ref().and_then(|session| session.book.toc.get(index)).cloned()
+            else { return Ok(()); };
+        self.track_jump(|s|s.load_epub_chapter(entry.chapter, entry.fragment.as_deref()))?;
+        self.close_epub_toc();
+        self.epub_view.clear_selection();
+        self.reader_host().makeFirstResponder(Some(self.epub_view.active_text()));
         Ok(())
     }
 
@@ -5984,19 +6825,24 @@ impl State {
     }
 
     fn move_epub(&mut self, index: usize, target: EpubTarget<'_>) -> Result<()> {
+        self.navigate_epub(index, target, 0)
+    }
+
+    fn navigate_epub(&mut self, index: usize, target: EpubTarget<'_>, direction: isize) -> Result<()> {
         self.persist_position()?;
         let id = self.current.as_ref().ok_or("请先打开 EPUB。")?.id.clone();
         let session = self.epub.as_mut().ok_or("请先打开 EPUB。")?;
         if index != session.chapter {
-            let mut chapter = session.book.chapter(index)?;
+            let Some((index, mut chapter)) = session.book.reading_chapter(index, direction)? else {
+                return Ok(());
+            };
             let marks = self.store.page_highlights(&id, index)?;
+            let offset = target.offset(&chapter.fragments)?;
             session.fragments = std::mem::take(&mut chapter.fragments);
             session.chapter = index;
-            let offset = target.offset(&session.fragments);
             self.epub_view.display(&chapter, &marks, offset);
-            self.update_epub_menu();
         } else {
-            let offset = target.offset(&session.fragments);
+            let offset = target.offset(&session.fragments)?;
             self.epub_view.scroll_to(offset);
         }
         self.update_epub_page_field();
@@ -6036,9 +6882,19 @@ impl State {
         }
     }
 
+    fn finish_epub_resize(&self) {
+        if self.epub.is_some() && !self.epub_view.view.isHidden() {
+            self.update_epub_page_field();
+        }
+        if self.compare.epub_chapter().is_some() && !self.compare.epub.view.isHidden() {
+            self.compare.update_controls();
+        }
+    }
+
     fn update_epub_page_field(&self) {
         let Some(session) = &self.epub else { return };
         self.epub_view.refresh_pagination();
+        self.update_epub_toc_button();
         let (value, kind, tooltip) = match &session.pages {
             EpubPagination::Indexing(_) => (String::new(), "整理", "正在整理这本书的页码。".into()),
             EpubPagination::Unavailable(reason) => (String::new(), "目录", reason.clone()),
@@ -6057,12 +6913,17 @@ impl State {
         } else {
             (screen + 1).to_string()
         };
-        let progress = match &session.pages {
-            EpubPagination::Ready(map) => map.progress(&value),
+        let chapter_progress = format!("本章第 {screens} / {total} 页");
+        let progress = match (&session.pages, self.epub_view.visible_text_bounds()) {
+            (EpubPagination::Ready(map), Some((first, last))) => map.progress_range(
+                EpubLocation { chapter: session.chapter, offset: first },
+                EpubLocation { chapter: session.chapter, offset: last },
+            ),
             _ => String::new(),
         };
-        self.epub_view.set_progress(&progress);
-        let tooltip = ns(&format!("本章第 {screens} / {total} 页。{tooltip}"));
+        let footer = if progress.is_empty() { &chapter_progress } else { &progress };
+        self.epub_view.set_progress(footer);
+        let tooltip = ns(&format!("{chapter_progress}。{tooltip}"));
         self.epub_page_field
             .setEnabled(matches!(session.pages, EpubPagination::Ready(_)));
         self.epub_page_field.setToolTip(Some(&tooltip));
@@ -6088,7 +6949,7 @@ impl State {
                 offset: self.epub_view.scroll_offset(),
             },
         )?;
-        self.move_epub(target.chapter, EpubTarget::Offset(target.offset))?;
+        self.track_jump(|s|s.move_epub(target.chapter, EpubTarget::Offset(target.offset)))?;
         self.reader_host()
             .makeFirstResponder(Some(self.epub_view.active_text()));
         self.update_epub_page_field();
@@ -6110,9 +6971,10 @@ impl State {
             {
                 self.epub_view.clear_selection();
                 self.epub_view.begin_turn(step);
-                return self.move_epub(
+                return self.navigate_epub(
                     chapter,
                     EpubTarget::Offset(if step < 0 { usize::MAX } else { 0 }),
+                    step,
                 );
             }
             return Ok(());
@@ -6143,7 +7005,7 @@ impl State {
                 .checked_add_signed(step)
                 .filter(|next| *next < epub.book.chapters.len())
             {
-                self.load_epub_chapter(next, None)?;
+                self.navigate_epub(next, EpubTarget::Offset(0), step)?;
             }
         } else if let (Some(page), Some(doc)) = (self.reader_page(), &self.document) {
             let (page, step) = if unsafe { self.reader.displayMode() } == PDFDisplayMode::TwoUp {
@@ -6175,6 +7037,7 @@ impl State {
 
     fn update_pdf_navigation(&mut self, page: usize) {
         self.pdf_chapters.update(page);
+        self.focus_number(page);
         if self.page_field.currentEditor().is_none() {
             self.page_field.setStringValue(&ns(&(page + 1).to_string()));
         }
@@ -6199,6 +7062,44 @@ impl State {
             viewport.restore();
         }
         self.update_scan(false)
+    }
+
+    fn edit_scan(&mut self, owner:&Controller, undo:bool)->Result<()> {
+        let book=self.current.as_ref().filter(|b| b.format==BookFormat::Pdf).ok_or("请先打开 PDF。")?.id.clone();
+        let anchor=self.scan.visible_anchor(&self.reader).cloned();
+        let page=anchor.as_ref().map(|a|a.page).or_else(||self.reader_page()).ok_or("找不到当前页。")?;
+        let alert=NSAlert::new(owner.mtm());
+        let result=if undo {
+            alert.setMessageText(&ns(&format!("撤销第 {} 页上次 OCR 校正？",page+1)));
+            alert.setInformativeText(&ns("已经保存的高亮和摘录将保持原样。"));
+            alert.addButtonWithTitle(&ns("撤销校正"));
+            alert.addButtonWithTitle(&ns("取消"));
+            if alert.runModal()!=NSAlertFirstButtonReturn {return Ok(())}
+            self.store.undo_correction(&book,page)?
+        }else{
+            let Some((range,anchor))=self.scan.selected_line().zip(anchor) else {
+                self.update_alert(owner,"校正扫描页文字","请先在扫描页中选中同一行的识别文字，再打开「… → 校正选中文字」。");
+                return Ok(())
+            };
+            alert.setMessageText(&ns(&format!("校正第 {} 页的识别文字",page+1)));
+            alert.setInformativeText(&ns("校正用于选字、复制和书内搜索，原 PDF 和已保存的摘录保持原样。"));
+            let field=NSTextField::initWithFrame(owner.mtm().alloc(),rect(0.,0.,420.,28.));
+            field.setStringValue(&ns(&anchor.quote));
+            alert.setAccessoryView(Some(&field));
+            alert.window().setInitialFirstResponder(Some(&field));
+            alert.addButtonWithTitle(&ns("保存校正"));
+            alert.addButtonWithTitle(&ns("取消"));
+            if alert.runModal()!=NSAlertFirstButtonReturn {return Ok(())}
+            let value=field.stringValue().to_string();
+            if value==anchor.quote{return Ok(())}
+            self.store.correct_ocr(&book,page,range,&anchor.quote,&value)?
+        };
+        self.scan.replace_page(&book,page,result);
+        self.hide_selection_actions();
+        self.selected_saved=None;
+        self.close_search();
+        self.set_ocr_status(if undo {"已撤销上次校正"}else{"本页使用已校正文字"});
+        Ok(())
     }
 
     fn update_scan(&mut self, force: bool) -> Result<()> {
@@ -6248,12 +7149,16 @@ impl State {
     }
 
     fn poll_pdf_scan(&mut self) -> Result<()> {
+        let reading = self.reader_visible() || self.reader_overlay.is_none();
+        if !self.scan.busy() && (!reading || (!self.scan.pending() && self.facing_scan_next.is_none())) {
+            return Ok(());
+        }
         let page = self.reader_page();
         let facing = unsafe { self.reader.displayMode() } == PDFDisplayMode::TwoUp;
         let scheduled = self.scan.scheduled_page().filter(|active| {
             page.is_some_and(|page| *active == page || (facing && *active & !1 == page & !1))
         });
-        let allow_start = !self.compare.scan.busy();
+        let allow_start = reading && !self.compare.scan.busy();
         if let Some(message) = self.scan.poll_scheduled(
             &self.store,
             self.current.as_ref().map(|book| book.id.as_str()),
@@ -6472,6 +7377,11 @@ impl State {
         };
         self.reader_host().makeFirstResponder(Some(responder));
         let id = mark.id;
+        if let Some(notes)=&self.pinned_notes && notes.secondary==secondary && notes.book==mark.book_id
+            && let Some(column)=&notes.column {
+            column.reveal_quote(id,&mark.anchor);
+            self.place_pinned_notes();
+        }
         let quote = Quote::from_segments(
             mark.book_id,
             marks.into_iter().map(|part| part.anchor).collect(),
@@ -6753,8 +7663,8 @@ impl State {
             && notes.secondary == secondary
             && let Some(column) = &notes.column
             && self
-                .process_note_page(secondary)
-                .is_some_and(|(book, page)| book == notes.book && notes.pages == [page])
+                .process_scope(secondary)
+                .is_some_and(|(book, pages, bounds)| book == notes.book && notes.pages == pages && notes.text_bounds == bounds)
         {
             column.reveal(selected[0]);
             return Ok(());
@@ -6779,13 +7689,45 @@ impl State {
         }
     }
 
+    // PDF notes are addressed by physical page. EPUB anchors are UTF-16
+    // ranges within a chapter, which may occupy hundreds of screen pages.
+    fn process_scope(&self, secondary: bool) -> Option<(&str, Vec<usize>, Option<(usize, usize)>)> {
+        let (book, page) = self.process_note_page(secondary)?;
+        let (view, doc, epub) = if secondary {
+            (&self.compare.pdf, self.compare.document.as_ref(), &self.compare.epub)
+        } else {
+            (&self.reader, self.document.as_ref(), &self.epub_view)
+        };
+        let Some(doc) = doc else {
+            return Some((book, vec![page], epub.visible_text_bounds()));
+        };
+        let count = unsafe { doc.pageCount() };
+        let pages = match unsafe { view.displayMode() } {
+            PDFDisplayMode::TwoUp => {
+                let first = page & !1;
+                (first..(first + 2).min(count)).collect()
+            }
+            PDFDisplayMode::SinglePageContinuous | PDFDisplayMode::TwoUpContinuous => {
+                let mut pages: Vec<_> = unsafe { view.visiblePages() }.iter()
+                    .map(|p| unsafe { doc.indexForPage(&p) })
+                    .filter(|p| *p < count).collect();
+                pages.sort_unstable();
+                pages.dedup();
+                if pages.is_empty() { pages.push(page); }
+                pages
+            }
+            _ => vec![page],
+        };
+        Some((book, pages, None))
+    }
+
     fn refresh_following_process_notes(&mut self, owner: &Controller) -> Result<()> {
         if !self.follow_process_notes {
             return Ok(());
         }
         let secondary =
             self.follow_process_secondary && self.compare.attached() && self.compare.book.is_some();
-        let Some((book, page)) = self.process_note_page(secondary) else {
+        let Some((book, pages, bounds)) = self.process_scope(secondary) else {
             return Ok(());
         };
         let (width, height) = self.process_column_size(secondary);
@@ -6793,7 +7735,8 @@ impl State {
             let size = notes.view.frame().size;
             notes.book == book
                 && notes.secondary == secondary
-                && notes.pages == [page]
+                && notes.pages == pages
+                && notes.text_bounds == bounds
                 && (size.width - width).abs() < 1.0
                 && (size.height - height).abs() < 1.0
         }) {
@@ -6852,8 +7795,8 @@ impl State {
 
     fn process_column_size(&self, secondary: bool) -> (f64, f64) {
         let size = self.process_column_pane(secondary).bounds().size;
-        let width = (size.width * 0.28)
-            .clamp(112.0, 228.0)
+        let width = (size.width * 0.30)
+            .clamp(132.0, 272.0)
             .min((size.width - 168.0).max(76.0));
         (width.round(), size.height.max(1.0))
     }
@@ -6866,7 +7809,7 @@ impl State {
         }
     }
 
-    fn layout_process_readers(&mut self) {
+    fn layout_epub_body(&self) {
         let size = self.primary_pane.bounds().size;
         let frame = rect(
             0.0,
@@ -6881,6 +7824,10 @@ impl State {
                 self.epub_view.scroll_to(offset);
             }
         }
+    }
+
+    fn layout_process_readers(&mut self) {
+        self.layout_epub_body();
         if let Some(page) = self.reader_page() {
             self.layout_pdf_view(page);
             if self.reader_page() != Some(page)
@@ -6903,6 +7850,11 @@ impl State {
         self.margin_hover.hide();
         self.close_preview();
         let secondary = secondary && self.compare.book.is_some();
+        if self.follow_process_notes && (self.pinned_notes.is_none() || self.follow_process_secondary != secondary
+            || self.pinned_notes.as_ref().is_some_and(|n| n.column.is_none())) {
+            self.follow_process_secondary = secondary;
+            self.layout_process_readers();
+        }
         let (book, rail) = if secondary {
             (self.compare.book.as_ref(), &self.compare_margin)
         } else {
@@ -6915,21 +7867,14 @@ impl State {
             .iter()
             .filter_map(|id| rail.note(*id).map(|(mark, _)| mark.anchor.page))
             .collect::<Vec<_>>();
-        if (pages.is_empty() || self.follow_process_notes)
-            && let Some((_, page)) = self.process_note_page(secondary)
-        {
-            pages.clear();
-            pages.push(page);
-        }
-        pages.sort_unstable();
-        pages.dedup();
-        let mut notes = Vec::new();
-        for &page in &pages {
-            notes.extend(self.store.margin_notes(&book_id, page)?);
-        }
         if self.follow_process_notes {
-            self.follow_process_secondary = secondary;
-            self.layout_process_readers();
+            let Some((_, pages, text_bounds)) = self.process_scope(secondary) else {
+                return Ok(());
+            };
+            let mut notes = Vec::new();
+            for &page in &pages {
+                notes.extend(self.store.column_notes(&book_id, page, text_bounds)?);
+            }
             notes.sort_by_cached_key(|(mark, _)| {
                 let end = self.process_source_end(secondary, &mark.anchor, None);
                 (
@@ -6941,17 +7886,6 @@ impl State {
                     mark.id,
                 )
             });
-            let mut contents = Vec::with_capacity(notes.len());
-            for (mark, brief) in notes {
-                let text = if let Some(note) = self.store.process_note(mark.id)? {
-                    note.body
-                } else if let Some(note) = self.store.zotero_annotation(mark.id)? {
-                    note.comment
-                } else {
-                    brief
-                };
-                contents.push((mark, text));
-            }
             if let Some(previous) = self.pinned_notes.take() {
                 previous.remove();
             }
@@ -6960,13 +7894,14 @@ impl State {
                 owner,
                 &self.reader_workspace,
                 NSSize::new(width, height),
-                contents,
+                notes,
                 crate::plugins::enabled(&self.root),
             );
             self.pinned_notes = Some(PinnedProcessNotes {
                 book: book_id,
                 secondary,
                 pages,
+                text_bounds,
                 view: column.view.clone(),
                 column: Some(column),
             });
@@ -6980,6 +7915,15 @@ impl State {
                 column.reveal(id);
             }
             return Ok(());
+        }
+        if pages.is_empty() && let Some((_, page)) = self.process_note_page(secondary) {
+            pages.push(page);
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        let mut notes = Vec::new();
+        for &page in &pages {
+            notes.extend(self.store.margin_notes(&book_id, page)?);
         }
         // A badge represents overlapping anchors, not all the notes on its page.
         // Start with the clicked group, then keep the rest below in page order.
@@ -7128,6 +8072,7 @@ impl State {
             book: book_id,
             secondary,
             pages,
+            text_bounds: None,
             view: panel,
             column: None,
         });
@@ -8008,14 +8953,12 @@ impl State {
         else {
             return Ok(());
         };
-        if self
-            .store
-            .connection_questions(connection)?
-            .contains(&question)
-        {
-            return self.show_card_question(owner, question);
+        if let Some(question)=question {
+            return self.show_card_question(owner,question)
         }
-        self.store.link_connection(connection, question)?;
+        if !crate::cross_picker::choose_backlinks(owner.mtm(),&self.store,crate::backlinks::Owner::Connection(connection))? {
+            return Ok(())
+        }
         if let Some(editor) = &mut self.connection_editor {
             editor.metadata(&self.store)?;
             editor.message("已关联问题");
@@ -8461,7 +9404,7 @@ impl State {
             return self.compare.reveal(&self.store, anchor);
         }
         self.compare_active = false;
-        self.reveal_anchor(anchor)
+        self.track_jump(|s|s.reveal_anchor(anchor))
     }
 
     fn reveal_anchor(&mut self, anchor: &Anchor) -> Result<()> {
@@ -8470,6 +9413,7 @@ impl State {
                 self.load_epub_chapter(anchor.page, None)?;
             }
             self.epub_view.reveal(anchor)?;
+            self.update_epub_page_field();
             return self.persist_position();
         }
         let doc = self.document.as_ref().ok_or("请先打开一本 PDF。")?;
@@ -8557,7 +9501,13 @@ impl State {
         };
         let label = NSTextField::labelWithString(&ns(&heading), mtm);
         label.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
-        label.setFrame(rect(14.0, height - 32.0, 430.0, 20.0));
+        label.setFrame(rect(14.0, height - 32.0, 322.0, 20.0));
+        label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        let destinations=button(owner,"引用去向",sel!(showDestinations:),rect(345.0,height-37.0,99.0,27.0));
+        destinations.setTag(id as isize);
+        appearance::toolbar_button(&destinations);
+        destinations.setContentTintColor(Some(&appearance::color(0x526950,0xaac4ad)));
+        panel.addSubview(&destinations);
         label.setToolTip(Some(&ns(&heading)));
         panel.addSubview(&label);
         let editor_space = if inline.is_some() && comment.is_some() {
@@ -8806,29 +9756,34 @@ impl State {
         Ok(())
     }
 
+    fn show_destinations(&mut self,owner:&Controller,id:i64)->Result<()>{
+        self.collect_flags(owner);
+        self.flush_draft()?;
+        self.flush_articles()?;
+        self.flush_connection_draft()?;
+        let mark = self.store.reading_mark(id)?.ok_or("这处原文已不可用。")?;
+        let finder = self.finder.get_or_insert_with(|| Finder::new(owner));
+        finder.destinations(&self.root, id, &mark.anchor.quote)?;
+        self.article_insertion = None;
+        finder.show();
+        Ok(())
+    }
+
     fn choose_reading_question(&mut self, owner: &Controller) -> Result<()> {
         let Some(preview) = self.preview.as_mut() else {
             return Ok(());
         };
-        let selected = preview
-            .links
-            .indexOfSelectedItem()
-            .checked_sub(1)
-            .and_then(|index| preview.link_ids.get(index as usize))
-            .copied();
+        let index=preview.links.indexOfSelectedItem();
         preview.links.selectItemAtIndex(0);
-        let Some(question) = selected else {
-            return Ok(());
-        };
-        if self.store.link_reading(preview.id, question)? {
-            refresh_reading_links(&self.store, preview)?;
-            if let Some(view) = &mut self.questions {
-                view.update_links(&self.store)?;
+        if index==1 {
+            if crate::cross_picker::choose_backlinks(owner.mtm(), &self.store, crate::backlinks::Owner::Mark(preview.id))? {
+                refresh_reading_links(&self.store,preview)?;
+                if let Some(view)=&mut self.questions {view.update_links(&self.store)?;}
+                self.message("已更新关联问题");
             }
-            self.message("阅读记录已关联问题");
-        } else {
+        } else if let Some(&q)=preview.link_ids.get(index.saturating_sub(2) as usize) {
             self.close_preview();
-            self.show_card_question(owner, question)?;
+            self.show_card_question(owner,q)?;
         }
         Ok(())
     }
@@ -8910,8 +9865,44 @@ impl State {
         self.window.as_super()
     }
 
+    fn resume_reader(&mut self, owner: &Controller) -> Result<()> {
+        self.present_reader(owner)?;
+        if self.current.is_none()
+            && let Some(id) = crate::last_reading::load(&self.root)
+            && self.books.iter().any(|book| book.id == id)
+            && self.open_library_book(owner, &id).is_err()
+        {
+            self.message("上次阅读的书暂时无法打开，请从书架选择。");
+        }
+        Ok(())
+    }
+
+    fn refresh_retained_board(&mut self, owner: &Controller) -> Result<()> {
+        self.collect_flags(owner);
+        self.flush_draft()?;
+        let Some(book) = self.current.as_ref() else { return Ok(()) };
+        let body = self.store.board(&book.id)?.body;
+        if board::encode(self.editor.storage())? != body {
+            let id = crate::reading_boards::active(&self.store.db, &book.id)?;
+            let caret = NSTextInputClient::selectedRange(self.editor.as_super()).location;
+            self.load_reading_board(owner.mtm(), id)?;
+            let range = NSRange::new(caret.min(self.editor.string().length()), 0);
+            self.editor.setSelectedRange(range);
+            self.editor.scrollRangeToVisible(range);
+        } else {
+            self.reload_board_menu()?;
+        }
+        Ok(())
+    }
+
     fn present_reader(&mut self, owner: &Controller) -> Result<()> {
         if !self.reader_visible() {
+            if self.articles.as_ref().is_some_and(|v| v.window.isVisible()) {
+                self.close_articles(owner)?;
+            }
+            self.refresh_retained_board(owner)?;
+            // Search, citations and the shelf can all open a hidden reader.
+            self.refresh_shelf_rail(owner)?;
             if self.zotero_visible() {
                 self.close_zotero();
             }
@@ -8947,6 +9938,8 @@ impl State {
         self.flush_process_draft()?;
         self.flush_connection_draft()?;
         self.persist_position()?;
+        self.remember_pdf();
+        self.remember_board_position();
         self.compare.persist(&self.store)?;
         self.close_search();
         self.close_board_lookup();
@@ -8955,13 +9948,15 @@ impl State {
         self.close_pinned_notes();
         self.close_preview();
         self.hide_selection_actions();
+        self.set_focus(false);
         self.margin.close();
         self.compare_margin.close();
         self.margin_hover.hide();
         self.close_reading_folders();
+        self.close_epub_toc();
         owner.close_navigation();
-        self.scan.stop();
-        self.compare.scan.stop();
+        // Let a running OCR job complete and cache its own page. The tick
+        // loop keeps further requests paused until the reader is visible.
         self.reader_host().makeFirstResponder(None);
         if let Some(overlay) = &self.reader_overlay {
             overlay.setHidden(true);
@@ -9026,20 +10021,10 @@ impl State {
                 self.open_library_book(owner, &book)?;
                 self.switch_reading_board(owner.mtm(), id)?;
                 self.set_board_visible(true)?;
-                let body = self.editor.string();
-                let full = NSRange::new(0, body.length());
-                for word in query.split_whitespace() {
-                    let range = body.rangeOfString_options_range(
-                        &ns(word),
-                        NSStringCompareOptions::CaseInsensitiveSearch,
-                        full,
-                    );
-                    if range.length > 0 {
-                        self.reader_host().makeFirstResponder(Some(&self.editor));
-                        self.editor.setSelectedRange(range);
-                        self.editor.scrollRangeToVisible(range);
-                        break;
-                    }
+                if let Some(range) = crate::library_search::match_range(&self.editor.string(), query) {
+                    self.reader_host().makeFirstResponder(Some(&self.editor));
+                    self.editor.setSelectedRange(range);
+                    self.editor.scrollRangeToVisible(range);
                 }
                 Ok(())
             }
@@ -9162,11 +10147,7 @@ impl State {
             }
         }
         questions.reader_shade(true);
-        articles.set_view_mode(id.is_some());
-        if id.is_none() {
-            articles.notes.reload(owner, &mut self.store)?;
-        }
-        articles.show(&self.store, id)
+        articles.reopen(owner,&mut self.store,id)
     }
 
     fn close_articles(&mut self, owner: &Controller) -> Result<()> {
@@ -9174,6 +10155,7 @@ impl State {
         if let Some(articles) = &mut self.articles {
             articles.flush(&self.store)?;
             articles.notes.flush(&mut self.store)?;
+            articles.remember(&self.store);
             if let Some(parent) = articles.window.parentWindow() {
                 parent.removeChildWindow(&articles.window);
             }
@@ -9273,13 +10255,12 @@ impl State {
             .currentEditor()
             .map(|editor| editor.string())
             .unwrap_or_else(|| self.board_title.stringValue());
-        self.store
-            .rename_current_reading_board(&book.id, &title.to_string())?;
+        let active = crate::reading_boards::active(&self.store.db, &book.id)?;
         let text = board::encode(self.editor.storage())?;
-        self.store.draft(&book.id, &text)?;
+        self.store.save_reading_note_draft(&book.id, active, &title.to_string(), &text)?;
         self.update_reading_board_label(&title.to_string());
         self.draft_due.clear();
-        self.message("草稿已保存");
+
         Ok(())
     }
 
@@ -9293,10 +10274,8 @@ impl State {
             .currentEditor()
             .map(|editor| editor.string())
             .unwrap_or_else(|| self.board_title.stringValue());
-        self.store
-            .rename_current_reading_board(&book.id, &title.to_string())?;
         let text = board::encode(self.editor.storage())?;
-        self.store.save_board(&book.id, &text)?;
+        self.store.commit_board(&book.id,Some(&title.to_string()),&text)?;
         self.update_reading_board_label(&title.to_string());
         self.draft_due.clear();
         self.message("笔记板已保存");
@@ -9314,7 +10293,9 @@ fn refresh_reading_links(store: &Store, preview: &mut CitationPreview) -> Result
         format!("关联问题（{}）", linked.len())
     }));
     let questions = store.questions()?;
+    preview.links.addItemWithTitle(&ns("选择关联问题…"));
     for node in crate::questions::tree(&questions) {
+        if !linked.contains(&node.question.id) {continue}
         let number = if node.number.is_empty() {
             "核心"
         } else {
@@ -9331,14 +10312,8 @@ fn refresh_reading_links(store: &Store, preview: &mut CitationPreview) -> Result
         preview.link_ids.push(node.question.id);
     }
     preview.links.selectItemAtIndex(0);
-    preview.links.setEnabled(!preview.link_ids.is_empty());
-    preview
-        .links
-        .setToolTip(Some(&ns(if preview.link_ids.is_empty() {
-            "先在问题图写下一个问题。"
-        } else {
-            "选择问题建立关联。选择已勾选的问题可跳到问题页。"
-        })));
+    preview.links.setEnabled(!questions.is_empty());
+    preview.links.setToolTip(Some(&ns(if questions.is_empty() {"先在问题图写下一个问题。"} else {"选择关联问题，或打开已勾选的问题。"})));
     Ok(())
 }
 
@@ -9408,6 +10383,9 @@ fn set_menu(app: &NSApplication, c: &Controller) {
                 ("粘贴", sel!(paste:), "v", false),
                 ("全选", sel!(selectAll:), "a", false),
                 ("书内查找", sel!(openBookSearch:), "f", true),
+                ("沉浸阅读", sel!(toggleFocusMode:), "i", true),
+                ("回到上一处", sel!(readBack:), "[", true),
+                ("前进到下一处", sel!(readForward:), "]", true),
                 ("对照阅读", sel!(toggleComparison:), "", true),
                 ("加入共同选文", sel!(collectCommonExcerpt:), "", true),
                 ("写共同过程笔记", sel!(writeCommonProcess:), "", true),
@@ -9559,6 +10537,7 @@ pub fn run(
             true,
         )
     };
+    timer.setTolerance(0.018);
     app.run();
     timer.invalidate();
     unsafe { NSNotificationCenter::defaultCenter().removeObserver(&c) };
@@ -9922,6 +10901,12 @@ impl Controller {
         assert!(left.origin.x >= fitted.origin.x - 1.0);
         assert!(right.origin.x + right.size.width <= fitted.origin.x + fitted.size.width + 1.0);
         snapshot(&workspace, "pdf-facing-pages")?;
+        state.set_focus(true);
+        assert!(!state.focus_page.isHidden());
+        assert!(state.focus_page.stringValue().to_string().contains("1–2"));
+        snapshot(&workspace,"focus-pdf")?;
+        state.set_focus(false);
+        assert!(state.focus_page.isHidden());
         state.turn(1)?;
         assert_eq!(spread(&state.reader), [2, 3]);
         state.go_to_page(3)?;
@@ -10203,6 +11188,14 @@ impl Controller {
         assert_eq!(follow.state(), NSControlStateValueOn);
         assert_eq!(cell.borrow().pinned_notes.as_ref().unwrap().pages, [0]);
         snapshot(&workspace, "process-dense")?;
+        let compact = Self::workspace_test_button(&workspace,sel!(toggleMarginLength:),Some(first.id as isize))
+            .ok_or("long process note has no local folding control")?;
+        unsafe { compact.performClick(None) };
+        assert_eq!(compact.title().to_string(), "展开全文");
+        assert!(cell.borrow().pinned_notes.as_ref().unwrap().column.as_ref().unwrap().rows_are_separate());
+        snapshot(&workspace, "process-folded")?;
+        unsafe { compact.performClick(None) };
+        assert_eq!(compact.title().to_string(), "收起");
         {
             let state = cell.borrow();
             let column = state
@@ -10301,6 +11294,18 @@ impl Controller {
             unsafe { option.performClick(None) };
             assert_eq!(unsafe { cell.borrow().reader.displayMode() }, expected);
             assert_eq!(option.state(), NSControlStateValueOn);
+            if tag == 2 {
+                unsafe { follow.performClick(None) };
+                {
+                    let s = cell.borrow();
+                    let pinned = s.pinned_notes.as_ref().unwrap();
+                    assert_eq!(pinned.pages, [0, 1]);
+                    let labels = note_labels(&pinned.view);
+                    assert!(labels.iter().any(|v| v == "第二页的笔记跟随工具栏面板。"));
+                    assert!(pinned.column.as_ref().unwrap().rows_are_separate());
+                }
+                unsafe { follow.performClick(None) };
+            }
         }
         let excerpt_button =
             Self::workspace_test_button(&workspace, sel!(openBoardExcerpts:), None)
@@ -10482,6 +11487,17 @@ impl Controller {
             state.epub.as_ref().unwrap().chapter,
             state.epub_view.scroll_offset(),
         );
+        let prior_shelf = state.reading_shelf.view.isHidden();
+        let prior_height = state.reading_split.frame().size.height;
+        state.set_focus(true);
+        assert!(state.reading_shelf.view.isHidden() && state.reader_header.isHidden());
+        assert!(state.reading_split.frame().size.height > prior_height);
+        snapshot(&workspace,"focus-epub")?;
+        state.set_focus(false);
+        assert_eq!(state.reading_shelf.view.isHidden(),prior_shelf);
+        assert!(!state.reader_header.isHidden());
+        assert!((state.reading_split.frame().size.height-prior_height).abs() < 1.);
+        assert_eq!(state.epub_view.scroll_offset(),before.1);
         let epub_text = state.epub_view.left.text.clone();
         drop(state);
         assert!(window.makeFirstResponder(Some(&epub_text)));
@@ -10539,11 +11555,20 @@ impl Controller {
                 .as_ref()
                 .ok_or("followed panel closed when changing EPUB chapter")?;
             assert_eq!(panel.pages, [1]);
-            assert!(
-                note_labels(&panel.view)
-                    .iter()
-                    .any(|text| text == "EPUB 页边批注。")
-            );
+            // The fixture places the annotation several screens into chapter 2.
+            assert!(panel.text_bounds.unwrap().1 < anchor.start);
+            assert!(!note_labels(&panel.view).iter().any(|s| s == "EPUB 页边批注。"));
+        }
+        for _ in 0..80 {
+            if cell.borrow().epub_view.visible_text_bounds().unwrap().1 >= anchor.start {break;}
+            unsafe { next.performClick(None) };
+        }
+        {
+            let s = cell.borrow();
+            let panel = s.pinned_notes.as_ref().unwrap();
+            assert_eq!(panel.pages,[1]);
+            assert_eq!(panel.text_bounds,s.epub_view.visible_text_bounds());
+            assert!(note_labels(&panel.view).iter().any(|s| s == "EPUB 页边批注。"));
         }
         unsafe { follow.performClick(None) };
         let mut state = cell.borrow_mut();
@@ -10905,7 +11930,21 @@ impl Controller {
         capture(&workspace, "cards")?;
         view.toggle_cards(self, store)?;
         let alternate = view.create_page(self, store, "另一本问题页")?;
-        let alternate_child = store.create_question(Some(alternate), "选择来源")?;
+        let alternate_child = store.create_question_record(
+            alternate,
+            &crate::questions::NewRecord {
+                title: "同一段文字在不同的阅读阶段，为什么会产生不同的理解？".into(),
+                body: "第一次读这段话时，我留意的是作者如何定义经验。再读时，我想知道的是，自己的经历为什么会改变对这句话的判断。".into(),
+                origin: "自己的思考".into(),
+                source: "阅读札记 · 第三章".into(),
+                is_answer: false,
+            },
+        )?;
+        view.show(self, store)?;
+        capture(&workspace, "long-title")?;
+        view.open_canvas_question(store, alternate_child)?;
+        capture(&workspace, "source-detail")?;
+        view.close_editor(store)?;
         let collection = store.create_question_collection("汇总阅读问题", &[page, alternate])?;
         view.switch_page(self, store, collection)?;
         assert!(view.rehearsal_node_frame(first).is_some());
@@ -11004,6 +12043,11 @@ impl Controller {
                 "settings header has a gap at height {height}: {top} vs {:?}",
                 settings.bounds()
             );
+            let scroll = settings.subviews().iter()
+                .find_map(|v| v.downcast::<NSScrollView>().ok())
+                .ok_or("missing settings scroll area")?;
+            assert!(scroll.contentView().bounds().origin.y.abs() < 1.0,
+                    "top settings row slipped under the header at {height}");
             if height == 878.0 {
                 capture(&workspace, "settings-tall")?;
             }
@@ -11236,7 +12280,25 @@ impl Controller {
         state.open_library_book(self, &book)?;
         state.set_shelf_rail_visible(false);
         state.set_board_visible(true)?;
+        state.pdf_layout_choice=Some(crate::reader_header::PdfLayout::Single);
         state.go_to_page(0)?;
+        state.track_jump(|s| s.go_to_page(2))?;
+        assert_eq!(state.reader_page(),Some(2));
+        state.navigate(self,false)?;
+        assert_eq!(state.reader_page(),Some(0));
+        state.navigate(self,true)?;
+        assert_eq!(state.reader_page(),Some(2));
+        state.navigate(self,false)?;
+        state.zoom_pdf(1)?;
+        let zoom=unsafe{state.reader.scaleFactor()};
+        state.persist_position()?;
+        state.remember_pdf();
+        state.set_pdf_zoom_mode(PdfZoomMode::Width)?;
+        let current=state.current.clone().unwrap();
+        state.resume_pdf(&current);
+        assert!((unsafe{state.reader.scaleFactor()}-zoom).abs()<0.01);
+        assert!(state.pdf_zoom_mode==PdfZoomMode::Custom);
+        state.set_pdf_zoom_mode(PdfZoomMode::Width)?;
         let note = state.store.blank_reading_board(&book)?;
         state.switch_reading_board(self.mtm(), Some(note))?;
         state.board_title.setStringValue(&ns("读书记下的判断"));
@@ -11297,6 +12359,8 @@ impl Controller {
         articles.set_view_mode(true);
         articles.ready_for_writing(store)?;
         capture(&workspace, "my-writing")?;
+        articles.rehearse_long_list(store)?;
+        capture(&workspace, "long-writing-list")?;
         articles.set_view_mode(false);
         articles.notes.select(store, 0)?;
         articles
@@ -11309,7 +12373,20 @@ impl Controller {
         assert!(
             matches!(articles.notes.source(), Some(crate::writing_notes::Target::Note(_, Some(id))) if id == second_note)
         );
+        state.close_articles(self)?;
+        state.resume_reader(self)?;
+        assert_eq!(state.editor.string().to_string(),"在文稿入口接着写。");
+        assert_eq!(state.board_title.stringValue().to_string(),"第二篇笔记换个标题");
+        state.editor.setString(&ns("再回到书中继续写。"));
+        state.draft_due.changed(Instant::now());
+        state.show_articles(self,None)?;
+        assert_eq!(state.articles.as_ref().unwrap().notes.rehearse_body(),"再回到书中继续写。");
+        state.close_articles(self)?;
+        state.articles=None;
+        state.show_articles(self,None)?;
+        assert_eq!(state.articles.as_ref().unwrap().notes.rehearse_body(),"再回到书中继续写。");
         Ok(vec![
+            "round-tripped the active draft through both editors and a recreated writing window",
             "opened the first-run letter, graph, question overlay, card collection and compact book shelf",
             "opened the library picker, shelf and reader in one host window and returned from the shelf to the picker",
             "kept toolbar actions pinned at two widths, exposed three cloud actions in the menu and settings, and opened an older revision after scrolling",
@@ -11832,9 +12909,13 @@ impl Controller {
         {
             return Err("inserting the relation overwrote existing board text or changed either original passage".into());
         }
-        let editor = state.connection_editor.as_ref().unwrap();
+        crate::backlinks::Owner::Connection(id).replace(&state.store,&[question])?;
+        let State {connection_editor,store,questions,..}=&mut *state;
+        let editor = connection_editor.as_mut().unwrap();
+        editor.metadata(store)?;
         editor.rehearse_question(question)?;
-        state.choose_connection_question(self)?;
+        assert_eq!(editor.chosen_question(),Some((id,Some(question))));
+        questions.as_mut().unwrap().update_links(store)?;
         if !state
             .questions
             .as_ref()
@@ -12431,7 +13512,8 @@ impl Controller {
         state.toggle_book_scan()?;
         state.search_panel.as_ref().unwrap().popover.close();
         let count = |store: &Store| -> Result<usize> {
-            Ok(store.db.query_row(
+            let Some(cache)=store.page_cache(false)? else {return Ok(0)};
+            Ok(cache.query_row(
                 "SELECT count(*) FROM ocr_pages WHERE book_id=?1",
                 [&id],
                 |row| row.get(0),
@@ -12664,6 +13746,7 @@ impl Controller {
         }
         state.scan.extend(&document, &reader, center(to));
         let anchor = state.scan.anchor().ok_or("OCR selection missing")?.clone();
+        let span = state.scan.selected_line().ok_or("missing OCR line")?;
         reader.layoutSubtreeIfNeeded();
         if unsafe { rotated.annotations() }.count() != annotations_before
             || clip.as_ref().map(|clip| clip.bounds().origin) != offset_before
@@ -12738,7 +13821,18 @@ impl Controller {
                 return Err("OCR citation did not display the rotated source page".into());
             }
         }
+        let edited = state.store.correct_ocr(&id, 1, span, &anchor.quote, "校正样本 example")?;
+        assert!(!edited.search(1, &ns("校正样本"), 3).is_empty());
+        state.scan.replace_page(&id, 1, edited);
+        assert!(state.scan.begin(&document, &reader, center(from), |_| None));
+        state.scan.extend(&document, &reader, center(to));
+        assert_eq!(state.scan.anchor().ok_or("missing corrected OCR selection")?.quote, "校正样本 example");
+        let original = state.store.undo_correction(&id, 1)?;
+        state.scan.replace_page(&id, 1, original);
+        assert_eq!(state.store.marks(&id, 1)?[0].anchor, anchor);
+        assert_eq!(state.store.excerpts(&id)?[0].anchor, anchor);
         Ok(vec![
+            "corrected, searched, selected and reverted a scanned line while retaining earlier citations",
             "automatically recognized a scanned page in the background and allowed navigating immediately",
             "preserved Chinese characters and English spaces on normal and rotated pages",
             "reported uncached scan pages, then returned navigable Chinese matches on both pages after recognition",
@@ -12755,6 +13849,9 @@ impl Controller {
         let id = state.store.import_book(fixture)?;
         state.reload_books()?;
         state.open_library_book(self, &id)?;
+        if !state.reading_shelf.rehearsed_contains_book(&id) {
+            return Err("direct EPUB entry did not populate the reading shelf".into());
+        }
         let opened = state.epub_view.left.text.string().to_string();
         let image = epub_test_range(&opened, "\u{fffc}").ok_or("cover image was not displayed")?;
         if !state.reader_visible()
@@ -12798,6 +13895,13 @@ impl Controller {
             !chapter_text.contains("〔图片：note〕"),
             "footnote drew as a block image"
         );
+        if let Some(link)=epub_test_range(&chapter_text,"[注甲]") {
+            let tip=state.epub_view.footnote_at(state.epub_view.rehearsal_point(NSRange::new(link.location+1,1)));
+            assert!(tip.is_some_and(|t| t.1.contains("跨章原注")));
+        }
+        let star=epub_test_range(&chapter_text,"⁕").unwrap();
+        let tip=state.epub_view.footnote_at(state.epub_view.rehearsal_point(star));
+        assert_eq!(tip.as_ref().map(|t|t.1.as_str()),Some("测试脚注"));
         let first_page = state.epub_view.left.scroll.documentVisibleRect();
         assert_eq!(state.epub_view.screen_page().0, 0);
         assert!(
@@ -12899,6 +14003,59 @@ impl Controller {
             "width {:?}",
             viewport.bounds()
         );
+        state.epub_view.scroll_to(anchor);
+        drop(state);
+        for (width, height) in [(940., 622.), (1421., 790.), (970., 648.), (1430., 820.)] {
+            window.setContentSize(NSSize::new(width, height));
+            window.contentView().unwrap().layoutSubtreeIfNeeded();
+            let s = cell.borrow();
+            if let Some(dir) = std::env::var_os("WENJIAN_SMOKE_CAPTURE_DIR") {
+                capture_test_view(&s.reader_workspace,&PathBuf::from(dir).join(format!("epub-resize-{width}.png")))?;
+            }
+            s.epub_view.rehearsal_verify_spread()?;
+            assert_eq!(s.epub_view.scroll_offset(), anchor);
+        }
+        let state = cell.borrow_mut();
+        let original = viewport.frame().size;
+        // Simulate the tracking phase separately from the final reflow.
+        viewport.setFrameSize(NSSize::new(621., 420.));
+        state.epub_view.fit_live_spread();
+        viewport.setFrameSize(NSSize::new(527., 390.));
+        state.epub_view.fit_live_spread();
+        if let Some(dir) = std::env::var_os("WENJIAN_SMOKE_CAPTURE_DIR") {
+            capture_test_view(&viewport, &PathBuf::from(dir).join("epub-resize-drag.png"))?;
+        }
+        state.epub_view.rehearsal_verify_spread()?;
+        drop(state);
+        unsafe {
+            NSNotificationCenter::defaultCenter().postNotificationName_object(
+                NSWindowDidEndLiveResizeNotification, Some(&window),
+            );
+        }
+        let state = cell.borrow_mut();
+        state.epub_view.rehearsal_verify_spread()?;
+        assert_eq!(state.epub_view.visible_pages().len(), 1);
+        for (width, height) in [(1004., 588.), (642., 474.), (911., 564.), (879., 508.),
+                                (878., 509.), (877., 510.), (510., 448.), (993., 550.)] {
+            viewport.setFrameSize(NSSize::new(width, height));
+            state.epub_view.refresh_pagination();
+            assert_eq!(state.epub_view.scroll_offset(), anchor);
+            state.epub_view.scroll_to(0);
+            let mut cursor = 0;
+            loop {
+                state.epub_view.rehearsal_verify_spread()?;
+                let (first, last) = state.epub_view.visible_text_bounds().unwrap();
+                assert_eq!(first, cursor);
+                cursor = last + 1;
+                if !state.epub_view.turn_page(1) {
+                    break;
+                }
+            }
+            assert_eq!(cursor, chapter_text.encode_utf16().count());
+            state.epub_view.scroll_to(anchor);
+        }
+        viewport.setFrameSize(original);
+        state.epub_view.scroll_to(0);
         let left = state.epub_view.left.scroll.documentVisibleRect();
         let right = state.epub_view.right.scroll.documentVisibleRect();
         assert!(right.origin.y >= left.origin.y + left.size.height - 1.0);
@@ -12913,11 +14070,22 @@ impl Controller {
             .string()
             .substringWithRange(range)
             .to_string();
-        let selection = NSRange::new(range.location, text.chars().next().unwrap().len_utf16());
+        let start = text.len() - text.trim_start().len();
+        let first = text[start..].chars().next().ok_or("right page has no readable text")?;
+        let selection = NSRange::new(range.location + text[..start].encode_utf16().count(), first.len_utf16());
         state.epub_view.right.text.setSelectedRange(selection);
         state.epub_view.note_selection(&state.epub_view.right.text);
         let selected = state.epub_view.selected(2)?;
         assert_eq!(selected.start, selection.location);
+        drop(state);
+        for (width, height) in [(940., 622.), (1430., 820.)] {
+            window.setContentSize(NSSize::new(width, height));
+            window.contentView().unwrap().layoutSubtreeIfNeeded();
+            let s = cell.borrow();
+            let point = s.epub_view.rehearsal_point(selection);
+            assert_eq!(s.epub_view.drag_at(point, 2).map(|(_, a)| a), Some(selected.clone()));
+        }
+        let mut state = cell.borrow_mut();
         let target = state.epub_view.rehearsal_point(selection);
         if let Some(directory) = std::env::var_os("WENJIAN_SMOKE_CAPTURE_DIR") {
             state.rehearsal_wait_for_epub_pages()?;
@@ -12949,13 +14117,79 @@ impl Controller {
                     .origin
                     .x
         );
+        state.set_shelf_rail_visible(true);
+        state.layout_epub_body();
+        assert_eq!(state.epub_view.visible_pages(), 0..2);
         state.set_board_visible(true)?;
         assert_eq!(state.epub_view.visible_pages().len(), 1);
         let shown = state.epub_view.rehearsal_visible_text(0).unwrap();
         assert!((shown.location..shown.location + shown.length).contains(&selected.start));
         assert_eq!(state.epub_view.scroll_offset(), selected.start);
         state.set_board_visible(false)?;
+        assert!(!state.reading_shelf.view.isHidden());
         assert_eq!(state.epub_view.visible_pages(), 0..2);
+        assert_eq!(state.epub_view.scroll_offset(), selected.start);
+        if std::env::var_os("WENJIAN_BENCH_EPUB").is_some() {
+            let saved_offset = state.epub_view.scroll_offset();
+            let original = viewport.frame().size;
+            for _ in 0..3 {
+                let started = Instant::now();
+                for _ in 0..10 {
+                    viewport.setFrameSize(NSSize::new(original.width, original.height - 71.0));
+                    state.epub_view.refresh_pagination();
+                    viewport.setFrameSize(original);
+                    state.epub_view.refresh_pagination();
+                }
+                let a = started.elapsed();
+                let started = Instant::now();
+                for _ in 0..5 {
+                    state.apply_type(self,epub_view::Preferences([0,0,0,0,0,1]))?;
+                    state.apply_type(self,Default::default())?;
+                }
+                let b = started.elapsed();
+                let started = Instant::now();
+                for _ in 0..10 {
+                    state.epub_view.turn_page(1);
+                    state.epub_view.turn_page(-1);
+                }
+                eprintln!("EPUB benchmark: height20={a:?} mode10={b:?} turn20={:?}", started.elapsed());
+            }
+            state.epub_view.scroll_to(saved_offset);
+        }
+        let saved_style=epub_view::Preferences([1,3,2,2,4,1]);
+        state.store.add_mark(&id,MarkKind::Highlight,selected.clone())?;
+        state.epub_view.reveal(&selected)?;
+        state.apply_type(self,saved_style)?;
+        assert_eq!(state.epub_view.selected(2)?, selected);
+        assert!(state.epub_view.rehearsal_mark_present(&selected));
+        if let Some(dir) = std::env::var_os("WENJIAN_SMOKE_CAPTURE_DIR") {
+            capture_test_view(&state.reader_workspace,&PathBuf::from(dir).join("epub-night.png"))?;
+            let panel=typesetting::panel(self,saved_style);
+            self.present_footnote(&state.epub_view.view,rect(50.,120.,16.,14.),"脚注原文示例");
+            assert!(self.ivars().navigation.borrow().as_ref().is_some_and(|p|p.isShown()));
+            self.close_navigation();
+            assert!(panel.subviews().count()>=14);
+            let sizes = panel.subviews().iter()
+                .filter_map(|v| v.downcast::<NSPopUpButton>().ok())
+                .find(|menu| menu.tag() == 1).ok_or("missing font size menu")?;
+            assert_eq!(sizes.selectedItem().unwrap().title().to_string(), "20");
+            assert_eq!(sizes.itemAtIndex(0).unwrap().title().to_string(), "14");
+            assert_eq!(sizes.itemAtIndex(2).unwrap().tag(), 0);
+        }
+        assert_eq!(state.epub_view.visible_pages().len(),1);
+        assert_eq!(state.epub_view.scroll_offset(),selected.start);
+        let restored:epub_view::Preferences=crate::local_ui::load(&state.root,&format!("type-{id}")).unwrap();
+        assert_eq!(restored.0,saved_style.0);
+        state.apply_type(self,Default::default())?;
+        assert_eq!(state.epub_view.selected(2)?, selected);
+        for style in [epub_view::Preferences([0,0,0,1,0,1]), Default::default()] {
+            state.apply_type(self, style)?;
+            state.epub_view.rehearsal_verify_spread()?;
+            assert_eq!(state.epub_view.selected(2)?, selected);
+        }
+        assert!(state.epub_view.rehearsal_mark_present(&selected));
+        assert_eq!(state.epub_view.scroll_offset(),selected.start);
+        assert_eq!(state.epub_view.visible_pages(),0..2);
         state.turn_by_key(1)?;
         assert_eq!(state.epub_view.visible_pages().start, 2);
         state.turn_by_key(-1)?;
@@ -12970,9 +14204,35 @@ impl Controller {
             return Err("returning to the cover did not restore the image".into());
         }
         assert_eq!(state.epub_view.visible_pages(), 0..1);
+        let dividers = fixture.with_file_name("dividers.epub");
+        if dividers.exists() {
+            let ncx = fixture.with_file_name("legacy-toc.epub");
+            let legacy = Publication::open(&ncx)?;
+            assert_eq!(legacy.toc[0].title, "旧书的分节");
+            assert_eq!(legacy.toc[0].fragment.as_deref(), Some("target"));
+            let other = state.store.import_book(&dividers)?;
+            state.reload_books()?;
+            state.open_library_book(self, &other)?;
+            assert_eq!(state.epub.as_ref().unwrap().chapter, 1);
+            state.turn(1)?;
+            assert_eq!(state.epub.as_ref().unwrap().chapter, 3);
+            state.turn_by_key(-1)?;
+            assert_eq!(state.epub.as_ref().unwrap().chapter, 1);
+            state.turn_by_key(1)?;
+            assert_eq!(state.epub.as_ref().unwrap().chapter, 3);
+            state.turn(1)?;
+            state.turn(1)?;
+            assert_eq!(state.epub.as_ref().unwrap().chapter, 5);
+            assert_eq!(state.store.reading_position(&other)?.0, 5);
+            assert!(state.load_epub_chapter(4, None).is_err());
+            assert_eq!(state.epub.as_ref().unwrap().chapter, 5);
+            state.rehearsal_wait_for_epub_pages()?;
+            assert!(state.root.join(format!(".wenjian-pages-v1-{other}")).is_file());
+        }
         Ok(vec![
             "opened an image-only SVG cover from the shelf and navigated to the next text section and back",
             "turned complete screen pages before crossing chapters and preserved the same text position across a resize",
+            "verified layout line bounds and retained selections across resizing, page modes, font changes, and margin changes",
             "clicked the right edge and turned once with a horizontal wheel gesture over the blank margin",
             "displayed consecutive left and right pages, selected and dragged a right-page quote, and kept its exact text location during single-page reflow",
         ])
@@ -13001,7 +14261,7 @@ impl Controller {
         state.open_book(book, self.mtm())?;
         let start = state.epub_view.left.text.string().to_string();
         if !start.contains("第一处原文。")
-            || state.epub_menu.isHidden()
+            || state.epub_toc_button.isHidden()
             || !state.reader.isHidden()
             || !state.display_mode.view.isHidden()
             || !state.pdf_zoom.isHidden()
@@ -13047,8 +14307,21 @@ impl Controller {
             .iter()
             .position(|entry| entry.fragment.as_deref() == Some("target") && entry.depth == 1)
             .ok_or("nested table-of-contents entry missing")?;
-        state.epub_menu.selectItemAtIndex((toc_index + 1) as isize);
-        state.choose_chapter()?;
+        state.toggle_epub_toc(self);
+        assert!(state.epub_toc.is_some());
+        state.epub_toc.as_ref().unwrap().rehearse(self);
+        state.refresh_epub_toc(self, true);
+        if let Some(dir) = std::env::var_os("WENJIAN_SMOKE_CAPTURE_DIR") {
+            capture_test_view(&state.epub_toc.as_ref().unwrap().view, &PathBuf::from(dir).join("epub-toc.png"))?;
+        }
+        let before = state.epub_view.scroll_offset();
+        let chapter = state.epub.as_ref().unwrap().chapter;
+        assert!(state.load_epub_chapter(1, Some("missing-fragment")).is_err());
+        assert_eq!(state.epub.as_ref().unwrap().chapter, chapter);
+        assert_eq!(state.epub_view.scroll_offset(), before);
+        state.jump_epub_toc(toc_index)?;
+        assert!(state.epub_toc.is_none());
+        assert!(state.epub_toc_button.title().to_string().contains("分节：经验"));
         if state.epub.as_ref().ok_or("missing EPUB state")?.chapter != 1
             || state.epub_view.scroll_offset() == 0
         {
@@ -13057,9 +14330,16 @@ impl Controller {
         let chapter = state.epub_view.left.text.string().to_string();
         let span = epub_test_range(&chapter, "🙂 经验发生在我们和世界的关系中。")
             .ok_or("fixture quote two missing")?;
-        state.epub_view.left.text.setSelectedRange(span);
+        let expected = crate::store::Anchor {
+            page: 1,
+            start: span.location,
+            len: span.length,
+            quote: "🙂 经验发生在我们和世界的关系中。".into(),
+            rects: Vec::new(),
+        };
+        state.epub_view.reveal(&expected)?;
         state.mark(MarkKind::Highlight)?;
-        state.epub_view.left.text.setSelectedRange(span);
+        state.epub_view.reveal(&expected)?;
         let point = state
             .epub_view
             .rehearsal_point(NSRange::new(span.location + 3, 1));
@@ -13201,14 +14481,13 @@ impl Controller {
             state.store.import_book(fixture)?
         };
         state.reload_books()?;
-        let book = state
-            .books
-            .iter()
-            .find(|book| book.id == id)
-            .ok_or("paginated book missing")?
-            .clone();
-        state.open_book(book, self.mtm())?;
-        if !reopen {
+        if reopen {
+            state.resume_reader(self)?;
+            if state.current.as_ref().is_none_or(|book| book.id != id) {
+                return Err("opening Reading did not resume the last book".into());
+            }
+        } else {
+            state.open_library_book(self, &id)?;
             state.turn(1)?;
             if state.epub.as_ref().unwrap().chapter != 1 {
                 return Err("chapter turning was blocked by EPUB page indexing".into());
@@ -13238,21 +14517,30 @@ impl Controller {
             if state.jump_epub_page().is_ok() || state.epub.as_ref().unwrap().chapter != 1 {
                 return Err("broken page anchor changed the current location".into());
             }
-            state.epub_page_field.setStringValue(&ns("47"));
+            state.epub_page_field.setStringValue(&ns("123456"));
             state.jump_epub_page()?;
         }
         let session = state.epub.as_ref().unwrap();
         if session.chapter != 2
             || state.epub_view.scroll_offset() != session.fragments["printed-last"]
-            || state.epub_page_field.stringValue().to_string() != "47"
+            || state.epub_page_field.stringValue().to_string() != "123456"
         {
             return Err(
                 "printed page at the end of a short chapter did not preserve its position".into(),
             );
         }
+        let page = &state.epub_page_field;
+        let label = page.cell().ok_or("missing EPUB page field cell")?;
+        if page.frame().size.width < label.cellSize().width
+            || state.epub_page_kind.frame().origin.x < page.frame().origin.x + page.frame().size.width
+            || !state.epub_view.progress_text().contains("123456")
+        {
+            return Err(format!("six-digit EPUB page was clipped: {:?}, {:?}, {}",
+                page.frame(), label.cellSize(), state.epub_view.progress_text()).into());
+        }
         if reopen {
             return Ok(vec![
-                "a new AppKit process restored printed page 47 at its exact short-chapter fragment",
+                "opened Reading in a fresh AppKit process and restored the last book to the exact six-digit print page",
             ]);
         }
         let estimated_id = state
@@ -13283,7 +14571,10 @@ impl Controller {
         if state.jump_epub_page().is_ok() || state.current.as_ref().unwrap().page != 1 {
             return Err("out-of-range estimated page changed the reading position".into());
         }
+        state.open_library_book(self, &id)?;
+        state.finish_reading(self)?;
         Ok(vec![
+            "showed a six-digit EPUB page in the editable control and the footer without clipping",
             "indexed printed EPUB pages while chapter turning remained available",
             "jumped by Roman label, full-width digits and an exact short-chapter fragment",
             "ignored a broken print anchor and rejected an out-of-range estimated page",
@@ -13548,6 +14839,19 @@ impl Controller {
         state.mark(MarkKind::Highlight)?;
         if state.store.marks(&second, 1)?.len() != 1 || !state.store.marks(&first, 1)?.is_empty() {
             return Err("comparison highlight was filed into the wrong book".into());
+        }
+        {
+            let State { compare, store, .. } = &mut *state;
+            let highlight = store.page_highlights(&second, 1)?.pop().unwrap();
+            let offset = compare.epub.scroll_offset();
+            assert!(compare.epub.rehearsal_mark_present(&highlight.anchor));
+            store.db.execute("UPDATE marks SET plugin_archived_at=1 WHERE id=?1", [highlight.id])?;
+            compare.reload_marks(store)?;
+            assert!(!compare.epub.rehearsal_mark_present(&highlight.anchor));
+            store.db.execute("UPDATE marks SET plugin_archived_at=NULL WHERE id=?1", [highlight.id])?;
+            compare.reload_marks(store)?;
+            assert!(compare.epub.rehearsal_mark_present(&highlight.anchor));
+            assert_eq!(compare.epub.scroll_offset(), offset);
         }
         state.open_search(self)?;
         state
@@ -13943,7 +15247,15 @@ impl Controller {
             if view.rehearsal_label(nested).as_deref() != Some("X1.1.1  再下一层") {
                 return Err("deep cross branch was not navigable after restoring".into());
             }
+            view.remember_view(store);
+            let mut reopened = Questions::new(self);
+            reopened.show(self, store)?;
+            if reopened.rehearsal_node_frame(nested).is_none() {
+                return Err("new workspace did not restore the locally expanded branch".into());
+            }
+            reopened.window.orderOut(None);
             return Ok(vec![
+                "restored local branch expansion in a new workspace without changing the backup",
                 "restored collapsed cross groups, original and revised sources, nested links and a pending note",
             ]);
         }
@@ -14126,14 +15438,13 @@ impl Controller {
                 .store
                 .create_process_note(&pdf, quote.anchor, "扫描以外的一条 PDF 线索")?;
         state.open_reading_record(self, excerpt)?;
-        let preview = state.preview.as_ref().unwrap();
-        let link = preview
-            .link_ids
-            .iter()
-            .position(|&i| i == question)
-            .ok_or("missing reading relation choice")?;
-        preview.links.selectItemAtIndex(link as isize + 1);
-        state.choose_reading_question(self)?;
+        crate::backlinks::Owner::Mark(excerpt).replace(&state.store,&[question])?;
+        {
+            let State{store,preview,..}=&mut *state;
+            let preview=preview.as_mut().unwrap();
+            refresh_reading_links(store,preview)?;
+            assert!(preview.link_ids.contains(&question));
+        }
         if state.store.reading_questions(excerpt)? != [question]
             || state.store.process_notes(&pdf)?.len() != 1
         {
@@ -14143,8 +15454,7 @@ impl Controller {
             );
         }
         state.open_reading_record(self, note.id)?;
-        state.preview.as_ref().unwrap().links.selectItemAtIndex(1);
-        state.choose_reading_question(self)?;
+        crate::backlinks::Owner::Mark(note.id).replace(&state.store,&[question])?;
         let native = unsafe { state.reader.currentSelection().and_then(|s| s.string()) };
         if native.is_none_or(|text| text.to_string() != pdf_anchor.quote) {
             return Err("PDF note did not select the original words".into());
@@ -14171,6 +15481,20 @@ impl Controller {
         }
         let path = state.root.clone();
         let finder = state.finder.get_or_insert_with(|| Finder::new(self));
+        finder.destinations(&path, epub_note.id, phrase)?;
+        let wait = Instant::now();
+        while !finder.rehearsal_ready() {
+            finder.poll(self);
+            if wait.elapsed() > Duration::from_secs(5) {
+                return Err("citation lookup timed out".into());
+            }
+            NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.012));
+        }
+        if !finder.references() || !finder.rehearsal_hits().iter().any(|hit| hit.target == FoundMaterial::Question(question)) {
+            return Err("backlink finder did not show linked question".into());
+        }
+        finder.set_picking(false);
+        finder.rehearse_filters(&path,self)?;
         finder.submit_text(&path, "线索")?;
         let start = Instant::now();
         while !finder.rehearsal_ready() {
@@ -14224,6 +15548,7 @@ impl Controller {
         );
         Ok(vec![
             "linked a PDF citation and separate PDF and EPUB process notes to the same question",
+            "opened citation destinations asynchronously and switched back to library search",
             "found a phrase in a board, a card, a question draft and both process notes",
             "jumped from a finder row to the original EPUB text and opened the attached note",
             "verified exact PDF selection, excerpt search and backup integrity",
@@ -14562,6 +15887,14 @@ impl Controller {
                 || state.reader_page() != Some(2)
             {
                 return Err("book metadata edit disturbed the active reader".into());
+            }
+        }
+        if reopen {
+            state.resume_reader(self)?;
+            if state.current.as_ref().is_none_or(|current| current.id != pdf)
+                || state.reader_page() != Some(2)
+            {
+                return Err("opening Reading did not resume the last PDF and page".into());
             }
         }
         let folder = state
@@ -15004,13 +16337,7 @@ impl Controller {
             }
             keys.push(stamp.elapsed().as_secs_f64() * 1000.0);
             if index % 8 == 0 {
-                let State {
-                    scan,
-                    compare,
-                    store,
-                    ..
-                } = &mut *state;
-                scan.poll_scheduled(store, Some(&scan_id), Some(scan_page), !compare.scan.busy())?;
+                state.poll_pdf_scan()?;
                 NSRunLoop::currentRunLoop()
                     .runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.008));
             }
@@ -15044,27 +16371,67 @@ impl Controller {
             if scan_began.elapsed() >= Duration::from_secs(30) || !state.scan.busy() {
                 break None;
             }
-            let State {
-                scan,
-                compare,
-                store,
-                ..
-            } = &mut *state;
-            scan.poll_scheduled(store, Some(&scan_id), Some(scan_page), !compare.scan.busy())?;
+            state.poll_pdf_scan()?;
             NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.060));
         };
         let scan_ms = scan_began.elapsed().as_millis();
-        if force_scan_fallback && scan_result != Some(true) {
-            return Err(
-                "offline OCR did not create selectable text on the scanned book while editing"
-                    .into(),
-            );
+        if (force_scan_fallback || scan_pages == 2) && scan_result != Some(true) {
+            return Err("a running OCR job did not cache the scan after switching to writing".into());
+        }
+        if state.scan.busy() {
+            return Err("started a new page while the reader was hidden".into());
+        }
+        let mut finder_times = Vec::new();
+        {
+            let path = state.root.clone();
+            let finder = state.finder.get_or_insert_with(|| Finder::new(self));
+            for term in ["Reading sample", "定稿", "长文定稿锚点"] {
+                let start = Instant::now();
+                finder.submit_text(&path, term)?;
+                while !finder.rehearsal_ready() {
+                    finder.poll(self);
+                    if start.elapsed() > Duration::from_secs(15) {
+                        return Err("timed out finding large library material".into());
+                    }
+                    if !finder.rehearsal_ready() {
+                        NSRunLoop::currentRunLoop()
+                            .runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.005));
+                    }
+                }
+                finder_times.push(start.elapsed().as_millis());
+                if finder.rehearsal_hits().is_empty() {
+                    return Err("finder failed to show large library matches".into());
+                }
+                if term == "Reading sample" {
+                    if finder.result_count() < 24000 || finder.rehearsal_hits().len()!=60 || finder.rehearsal_page() != (0, false, true) {
+                        return Err("finder truncated a large hit list".into());
+                    }
+                    let first=finder.target(0);
+                    let turn=|finder:&mut Finder,dir|->Result<()>{
+                        finder.display(self,dir);
+                        while !finder.rehearsal_ready(){
+                            if start.elapsed()>Duration::from_secs(18){return Err("finder page timed out".into());}
+                            finder.poll(self);
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Ok(())
+                    };
+                    turn(finder,1)?;
+                    if finder.rehearsal_page() != (1, true, true) || finder.target(0).is_none() || finder.target(0)==first {
+                        return Err("finder did not open the second page".into());
+                    }
+                    turn(finder,-1)?;
+                    if finder.rehearsal_page() != (0, false, true) || finder.target(0)!=first {
+                        return Err("finder failed to return to the first page".into());
+                    }
+                }
+            }
         }
         let soak = std::env::var("WENJIAN_SOAK_SECONDS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0)
-            .min(120);
+            .min(14_400);
         let mut cycles = 0;
         let mut steady_memory = Vec::new();
         let mut reused_pdf = None;
@@ -15127,17 +16494,19 @@ impl Controller {
                 "synthetic_highlights": 24000, "synthetic_cards": 5000, "writing_chars": writing_length,
                 "open_pdf_ms": pdf_ms, "open_epub_ms": epub_ms, "set_long_text_ms": long_open_ms,
                 "page_turn_p95_ms": p95(&mut flips), "typing_p95_ms": p95(&mut keys),
-                "article_save_ms": save_ms, "global_search_ms": search_ms,
+                "article_save_ms": save_ms, "global_search_ms": search_ms, "finder_ms": finder_times,
                 "scan_produced_text": scan_result, "scan_elapsed_ms": scan_ms,
                 "forced_ocr_fallback": force_scan_fallback,
                 "app_peak_memory_mib": memory,
                 "soak_seconds": soak, "soak_cycles": cycles,
+                "soak_resident_mib_every_30_cycles": steady_memory.iter().step_by(30).copied().collect::<Vec<_>>(),
                 "soak_resident_first_mib": steady_memory.first(), "soak_resident_last_mib": steady_memory.last(),
                 "soak_resident_max_mib": steady_memory.iter().copied().reduce(f64::max),
             })
         );
         let mut checks = vec![
             "read a 400-page PDF with dense highlights and a 100-chapter EPUB",
+            "paged through 24000 matches, then found a Chinese term and an exact anchor via Finder",
             "rendered duplicate and separate stored highlights without covering the intervening PDF text",
             "typed into a long manuscript, saved it, and found its last edit in a larger local library",
         ];
@@ -15221,4 +16590,20 @@ fn epub_test_range(text: &str, quote: &str) -> Option<NSRange> {
         text[..index].encode_utf16().count(),
         quote.encode_utf16().count(),
     ))
+}
+
+impl Controller {
+    fn run_library_lookup(&self){
+            self.with_state(|s| {
+                s.collect_flags(self);
+                let result = s.flush_draft().and_then(|()| s.flush_question_draft())
+                    .and_then(|()| s.flush_cards(self)).and_then(|()| s.flush_articles());
+                if let Some(finder) = &mut s.finder {
+                    if let Err(error) = result.and_then(|()| finder.submit(&s.root)) {
+                        finder.message(&error.to_string());
+                    }
+                }
+                Ok(())
+            });
+    }
 }

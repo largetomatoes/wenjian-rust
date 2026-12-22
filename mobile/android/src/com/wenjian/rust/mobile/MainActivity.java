@@ -1,6 +1,15 @@
 package com.wenjian.rust.mobile;
 
 import android.app.Activity;
+import android.content.SharedPreferences;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import java.security.KeyStore;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.ActivityNotFoundException;
@@ -21,6 +30,41 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
 public final class MainActivity extends Activity {
+    private static volatile SharedPreferences vault;
+    // Only the native sync worker calls this method. It is not a WebView bridge.
+    private static synchronized byte[] credentials(int op, byte[] data) throws Exception {
+        final String alias = "wenjian.nutstore.v1";
+        KeyStore keys = KeyStore.getInstance("AndroidKeyStore");
+        keys.load(null);
+        if (op == 2) {
+            if (!vault.edit().clear().commit()) throw new IOException();
+            if (keys.containsAlias(alias)) keys.deleteEntry(alias);
+            return new byte[0];
+        }
+        if (op == 0 && !vault.contains("value")) return new byte[0];
+        SecretKey key = (SecretKey)keys.getKey(alias, null);
+        if (op == 1 && key == null) {
+            KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            generator.init(new KeyGenParameterSpec.Builder(alias,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
+            key = generator.generateKey();
+        }
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        if (op == 1) {
+            cipher.init(Cipher.ENCRYPT_MODE, key);
+            byte[] encrypted = cipher.doFinal(data);
+            if (!vault.edit().putString("iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
+                .putString("value", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit()) throw new IOException();
+            return new byte[0];
+        }
+        if (op != 0 || key == null) throw new IOException();
+        cipher.init(Cipher.DECRYPT_MODE, key,
+            new GCMParameterSpec(128, Base64.decode(vault.getString("iv",""), Base64.NO_WRAP)));
+        return cipher.doFinal(Base64.decode(vault.getString("value",""), Base64.NO_WRAP));
+    }
+
     private static final int CHOOSE_BOOK = 43;
     private WebView webView;
     private String origin;
@@ -31,6 +75,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        vault = getApplicationContext().getSharedPreferences("wenjian-nutstore", MODE_PRIVATE);
         TextView loading = new TextView(this);
         loading.setGravity(android.view.Gravity.CENTER);
         loading.setText("正在打开问间…");

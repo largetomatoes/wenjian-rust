@@ -2,6 +2,7 @@
 set -euo pipefail
 cd -- "${0:A:h}"
 python3 - <<'PY'
+import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -10,6 +11,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import tempfile
 import threading
@@ -18,7 +20,7 @@ from urllib.parse import urlparse
 from zipfile import ZipFile
 
 root = pathlib.Path.cwd()
-application = root / "交付/问间·原生 Rust 试用.app/Contents/MacOS/WenjianLocal"
+application = pathlib.Path(os.environ.get("WENJIAN_TEST_MAC_APP", root / "交付/问间·Rust.app/Contents/MacOS/WenjianLocal"))
 fixture = root / "tests/fixtures/reading.pdf"
 
 def mixed_scan(source, target):
@@ -154,8 +156,59 @@ def zotero_fixture(base):
             api.shutdown()
             thread.join()
 
+def old_archive_round_trip(base):
+    book = fixture.read_bytes()
+    name = "旧书.pdf"
+    notes = {"data": {
+        "notes": [{"id": "root", "title": "待解释的问题"}],
+        "questionPages": [{"id": "page", "rootId": "root", "title": "旧问题页"}],
+        "libraryFolders": [{"id": "folder", "name": "原有分类"}],
+        "libraryBooks": [{"id": "old-book", "format": "pdf", "title": "旧书",
+                          "storedFile": name, "folderId": "folder"}],
+        "libraryHighlights": [{"id": "highlight", "libraryBookId": "old-book",
+                               "sourceLocation": "pdf:1", "quote": "Page 1"}],
+        "bookThoughts": [{"id": "board", "libraryBookId": "old-book",
+                          "composition": {"title": "随读", "body": "旧笔记"},
+                          "revisions": [{"body": "旧思路版本"}]}],
+    }}
+    drafts = {"home": {"drafts": {"root": {"text": "未完成的问题草稿"}}}}
+    encode = lambda value: json.dumps(value, ensure_ascii=False).encode()
+    note_bytes, draft_bytes = encode(notes), encode(drafts)
+    def item(data):
+        return {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    valid = base / "旧版.wenjian-backup"
+    for version in (1, 2):
+        manifest = {"format": "wenjian-complete-backup", "version": version,
+                    "notebook": item(note_bytes), "books": [dict(item(book), storedFile=name)]}
+        if version == 2:
+            manifest["drafts"] = item(draft_bytes)
+        head = encode(manifest)
+        payload = b"WENJIAN_BACKUP_V1\n" + struct.pack(">Q", len(head)) + head + note_bytes
+        payload += (draft_bytes if version == 2 else b"") + book
+        valid.write_bytes(payload)
+        restored = base / f"迁移资料库 v{version}"
+        command = [application, "--migrate-legacy-backup", valid, restored]
+        run = subprocess.run(command, capture_output=True, text=True, timeout=60, check=True)
+        result = json.loads(run.stdout)
+        assert result["book_files_verified"] == 1 and result["board_versions"] == 1, result
+        assert hashlib.sha256(next((restored / "library").glob("*.pdf")).read_bytes()).digest() == hashlib.sha256(book).digest()
+        with sqlite3.connect((restored / "wenjian-local.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
+            assert db.execute("SELECT COUNT(*) FROM reading_boards").fetchone() == (1,)
+            assert db.execute("SELECT COUNT(*) FROM marks").fetchone() == (1,), result
+            assert db.execute("SELECT COUNT(*) FROM question_thought_drafts").fetchone() == (version - 1,)
+        assert subprocess.run(command, capture_output=True, timeout=60).returncode != 0
+        assert valid.read_bytes() == payload
+    corrupt = base / "损坏.wenjian-backup"
+    corrupt.write_bytes(payload[:-1] + bytes((payload[-1] ^ 1,)))
+    rejected = base / "应拒绝"
+    failure = subprocess.run([application, "--migrate-legacy-backup", corrupt, rejected],
+                             capture_output=True, text=True, timeout=60)
+    assert failure.returncode != 0 and "SHA256" in failure.stderr and not rejected.exists(), failure.stderr
+    print("OK: v1/v2 legacy backups preserve books, highlights, board history and drafts, and reject corruption", flush=True)
+
 with tempfile.TemporaryDirectory(prefix="wenjian-native-test-") as temporary:
     base = pathlib.Path(temporary)
+    old_archive_round_trip(base)
     epub = fixture.with_name("reading.epub")
     svg_cover = base / "svg-cover.epub"
     paginated = base / "paginated.epub"
@@ -180,8 +233,27 @@ with tempfile.TemporaryDirectory(prefix="wenjian-native-test-") as temporary:
                     for n in range(180)
                 ).encode()
                 note = '<p>脚注示例<img src="Images/figure.png" alt="note" zy-footnote="测试脚注"/>保留上下文。</p>'.encode()
+                note += '<p>阅读脚注<a role="doc-noteref" href="notes.xhtml#one">[注甲]</a>。</p>'.encode()
                 data = data.replace(b"</body>", note + paragraphs + b"</body>")
             output.writestr(entry, data)
+        output.writestr("Text/notes.xhtml", '<html><body><aside role="doc-footnote" id="one">跨章原注</aside></body></html>'.encode())
+    with ZipFile(epub) as original, ZipFile(base / "legacy-toc.epub", "w") as output:
+        for entry in original.infolist():
+            data = original.read(entry)
+            if entry.filename.endswith(".opf"):
+                data = data.replace(b' properties="nav"', b'')
+                data = data.replace(b'</manifest>', b'<item id="toc" href="index.ncx" media-type="application/x-dtbncx+xml"/></manifest>')
+            output.writestr(entry, data)
+        output.writestr("Text/index.ncx", '<ncx><navMap><navPoint><navLabel><text>旧书的分节</text></navLabel><content src="middle.xhtml#target"/></navPoint></navMap></ncx>')
+    with ZipFile(epub) as original, ZipFile(base / "dividers.epub", "w") as output:
+        for entry in original.infolist():
+            data = original.read(entry)
+            if entry.filename.endswith(".opf"):
+                data = data.replace(b'</manifest>', b'<item id="blank" href="blank.xhtml" media-type="application/xhtml+xml"/></manifest>')
+                data = data.replace(b'<itemref ', b'<itemref idref="blank"/><itemref ')
+                data = data.replace(b'</spine>', b'<itemref idref="blank"/></spine>')
+            output.writestr(entry, data)
+        output.writestr("Text/blank.xhtml", "<html><body><p>&#160;</p></body></html>")
     with ZipFile(epub) as original, ZipFile(base / "shelf.epub", "w") as output:
         for entry in original.infolist():
             data = original.read(entry)
@@ -195,7 +267,7 @@ with tempfile.TemporaryDirectory(prefix="wenjian-native-test-") as temporary:
                 listing = b'''<nav epub:type="page-list" hidden=""><ol>
                     <li><a href="opening.xhtml">v</a></li>
                     <li><a href="middle.xhtml#target">11</a></li>
-                    <li><a href="end.xhtml#printed-last">47</a></li>
+                    <li><a href="end.xhtml#printed-last">123456</a></li>
                     <li><a href="end.xhtml#missing">99</a></li>
                 </ol></nav>'''
                 data = data.replace(b"</body>", listing + b"</body>")

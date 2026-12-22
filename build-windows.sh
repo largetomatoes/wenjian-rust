@@ -4,7 +4,7 @@ cd -- "$(dirname -- "$0")"
 source mobile/release-paths.sh
 
 stage="$PWD/target/windows-packaging"
-dist="$PWD/交付"
+dist="${WENJIAN_OUTPUT_DIR:-$PWD/交付}"
 pdf="$PWD/target/windows-resources/pdf"
 archive="$PWD/target/windows-deps/pdfjs-dist-5.4.624.tgz"
 digest="5c387457cd03cc2e7b9c9b1ed642e8148d1ba44c3b8e5b5b771526feb24b61b9"
@@ -56,7 +56,7 @@ loader="$(cargo metadata --locked --offline --format-version 1 --filter-platform
   python3 -c 'import json, pathlib, sys; packages = json.load(sys.stdin)["packages"]; print(next(pathlib.Path(p["manifest_path"]).parent for p in packages if p["name"] == "webview2-com-sys") / "x64" / "WebView2Loader.dll")')"
 test -s "$loader"
 
-name="Wenjian-Rust-0.1-Windows-x64-Setup.exe"
+name="Wenjian-Rust-0.2-Windows-x64-Setup.exe"
 makensis -V2 "-DWENJIAN_OUTPUT=$stage/$name" "-DWENJIAN_EXE=$target_output/wenjian-windows.exe" "-DWENJIAN_LOADER=$loader" "-DWENJIAN_ICON=$stage/AppIcon.ico" "-DWENJIAN_PDF=$pdf" "-DWENJIAN_UNINSTALL_FILES=$stage/uninstall-files.nsh" windows/installer.nsi
 mv -f -- "$stage/$name" "$dist/$name"
 (cd "$dist" && shasum -a 256 "$name" > "$name.sha256")

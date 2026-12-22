@@ -3,7 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 source mobile/release-paths.sh
 stage="$PWD/target/android-packaging"
-dist="$PWD/交付"
+dist="${WENJIAN_OUTPUT_DIR:-$PWD/交付}"
 tools="$PWD/target/mobile-tools"
 ndk="${ANDROID_NDK_HOME:-$tools/android-ndk-r28c}"
 platform="${WENJIAN_ANDROID_JAR:-$tools/tool-platform/android-35/android.jar}"
@@ -53,14 +53,11 @@ mkdir -p "$key_dir"
 chmod 700 "$key_dir"
 keystore="$key_dir/wenjian-rust.p12"
 passfile="$key_dir/wenjian-rust.pass"
-if [[ ! -f "$keystore" && ! -f "$passfile" ]]; then
-  (umask 077
-   openssl rand -hex 32 > "$passfile"
-   "$java/bin/keytool" -genkeypair -storetype PKCS12 -keystore "$keystore" -storepass:file "$passfile" \
-     -alias wenjian-rust -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Wenjian Rust Mobile")
+if [[ ! -s "$keystore" || ! -s "$passfile" ]]; then
+  echo "缺少原 Android 签名，请配置 WENJIAN_ANDROID_KEY_DIRECTORY，已停止打包。" >&2
+  exit 1
 fi
-test -s "$keystore" && test -s "$passfile"
-name="Wenjian-Rust-0.1-Android-arm64.apk"
+name="Wenjian-Rust-0.2-Android-arm64.apk"
 "$build_tools/apksigner" sign --ks "$keystore" --ks-pass "file:$passfile" --ks-key-alias wenjian-rust \
   --v4-signing-enabled false --out "$stage/$name" "$stage/aligned.apk"
 "$build_tools/apksigner" verify --verbose --print-certs "$stage/$name"

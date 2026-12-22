@@ -59,7 +59,9 @@ impl Drawer {
             icon.setAutoresizingMask(A::ViewMinYMargin);
             view.addSubview(&icon);
         }
-        let count = label(m, "0", rect(99.0, 588.0, 69.0, 28.0), 13.0, &ink);
+        let count = label(
+            m, "0", rect(105.0, 591.0, 69.0, 20.0), 12.0, &crate::reader_header::muted(),
+        );
         count.setAutoresizingMask(A::ViewMinYMargin);
         view.addSubview(&count);
         for (action, symbol, name, x) in [
@@ -108,10 +110,12 @@ impl Drawer {
             appearance::bordered_surface(m, rect(13.0, 181.0, 364.0, 284.0), &paper, &line, 9.0);
         capture_box.setAutoresizingMask(A::ViewMinYMargin);
         view.addSubview(&capture_box);
-        let capture_header = appearance::surface(
+        let capture_header = appearance::bordered_surface(
             m,
             rect(1.0, 243.0, 362.0, 40.0),
-            &appearance::color(0xf2f2e9, 0x30382f),
+            &appearance::action_fill(),
+            &appearance::action_fill(),
+            8.0,
         );
         capture_header.setAutoresizingMask(A::ViewMinYMargin);
         capture_box.addSubview(&capture_header);
@@ -122,6 +126,7 @@ impl Drawer {
             rect(12.0, 2.0, 336.0, 35.0),
         );
         appearance::toolbar_button(&disclosure);
+        disclosure.setContentTintColor(Some(&appearance::action_ink()));
         disclosure.setAlignment(NSTextAlignment::Left);
         capture_header.addSubview(&disclosure);
         let capture_content = NSView::initWithFrame(m.alloc(), rect(0.0, 1.0, 364.0, 242.0));
@@ -322,7 +327,7 @@ impl Drawer {
     }
 }
 
-const CARD_HEIGHT: f64 = 105.0;
+const CARD_HEIGHT: f64 = 92.0;
 pub(crate) const CARD_SPACING: f64 = CARD_HEIGHT + 8.0;
 
 pub(crate) fn list_card(
@@ -361,13 +366,18 @@ pub(crate) fn list_card(
             "未入图"
         }
     );
-    let kind = label(m, &meta, rect(11.0, 82.0, 86.0, 16.0), 11.0, &muted);
+    let kind = label(m, &meta, rect(11.0, 66.0, 86.0, 16.0), 11.0, &muted);
     kind.setFont(Some(&NSFont::boldSystemFontOfSize(11.0)));
+    if matches!(card.kind, Kind::Question) {
+        kind.setTextColor(Some(&appearance::color(0x465e86, 0xb7ceef)));
+    } else {
+        kind.setTextColor(Some(&appearance::action_ink()));
+    }
     row.addSubview(&kind);
     let time = label(
         m,
         &crate::question_view::timestamp(card.updated_at),
-        rect(99.0, 82.0, width - 110.0, 16.0),
+        rect(99.0, 66.0, width - 110.0, 16.0),
         11.0,
         &muted,
     );
@@ -380,23 +390,26 @@ pub(crate) fn list_card(
     preview.setTextColor(Some(&crate::reader_header::ink()));
     preview.setMaximumNumberOfLines(3);
     preview.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-    preview.setFrame(rect(11.0, 22.0, width - 22.0, 55.0));
+    if let Some(cell) = preview.cell() {
+        cell.setTruncatesLastVisibleLine(true);
+    }
+    preview.setFrame(rect(11.0, 6.0, width - 43.0, 55.0));
     preview.setAutoresizingMask(A::ViewWidthSizable);
     row.addSubview(&preview);
-    let link = label(
-        m,
-        "查看全文 ›",
-        rect(width - 82.0, 4.0, 71.0, 16.0),
-        11.0,
-        &muted,
-    );
-    link.setAutoresizingMask(A::ViewMinXMargin);
-    link.setAlignment(NSTextAlignment::Right);
-    row.addSubview(&link);
+    if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &ns("chevron.right"), None,
+    ) {
+        let arrow = NSImageView::imageViewWithImage(&image, m);
+        arrow.setFrame(rect(width - 26.0, 24.0, 14.0, 20.0));
+        arrow.setContentTintColor(Some(&muted));
+        arrow.setAutoresizingMask(A::ViewMinXMargin);
+        row.addSubview(&arrow);
+    }
     let open = button(owner, "", action, row.bounds());
     appearance::toolbar_button(&open);
     open.setAutoresizingMask(A::ViewWidthSizable);
     open.setTag(card.id as isize);
+    open.setToolTip(Some(&ns("查看全文")));
     open.setAccessibilityLabel(Some(&ns(&format!("查看全文 · {meta} · {}", card.preview))));
     row.addSubview(&open);
     row
@@ -427,6 +440,8 @@ fn choice(
     for title in titles {
         control.addItemWithTitle(&ns(title));
     }
+    appearance::quiet_menu(&control);
+    control.setContentTintColor(Some(&appearance::action_ink()));
     control.setAccessibilityLabel(Some(&ns(accessible)));
     control.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
     container.addSubview(&control);

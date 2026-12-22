@@ -155,6 +155,26 @@ fn webdav_round_trip_retains_local_drafts_and_remote_history() {
     assert_eq!(fs::read_dir(&revisions).unwrap().count(), 1);
     assert_eq!(fs::read_dir(&objects).unwrap().count(), 3);
     fs::write(&revision_conflict, b"").unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        // Fail every revisions request. After restart only automatic
+        // uploads of the verified, unchanged snapshot may skip that request.
+        let scratch = Scratch::create().unwrap();
+        let auto = || push(&client, &a, &scratch.0, &scratch.0.join("response"), true);
+        let skipped = auto().unwrap();
+        assert!(!skipped.uploaded && skipped.message.contains("未访问云端"));
+        let key = fingerprint_key(account);
+        let (_, digest): (String, String) = crate::local_ui::load(&a, &key).unwrap();
+        crate::local_ui::save(&a, &key, &("x".repeat(64), digest)).unwrap();
+        let other = Scratch::create().unwrap();
+        assert!(
+            push(&client, &a, &other.0, &other.0.join("response"), true)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("409")
+        );
+    }
     let conflict = run(&client, &a, Action::Push).err().unwrap().to_string();
     assert!(
         conflict.contains("版本目录存在访问冲突（HTTP 409）"),
@@ -223,7 +243,7 @@ fn webdav_round_trip_retains_local_drafts_and_remote_history() {
     let object = objects.join(book);
     let mut changed = fs::read(&object).unwrap();
     changed[0] ^= 1;
-    fs::write(object, changed).unwrap();
+    fs::write(&object, &changed).unwrap();
     assert!(run(&client, &b, Action::Pull(corrupted.clone())).is_err());
     assert!(!corrupted.exists());
 
@@ -245,7 +265,40 @@ fn webdav_round_trip_retains_local_drafts_and_remote_history() {
         fork_bytes,
     )
     .unwrap();
+    assert!(run(&client,&b,Action::Check).unwrap().message.contains("并行版本"));
     let fork_error = run(&client, &b, Action::Push).err().unwrap().to_string();
     assert!(fork_error.contains("多个并行"), "{fork_error}");
+    #[cfg(target_os = "macos")]
+    {
+        let versions = run(&client, &b, Action::Review).unwrap().versions.unwrap();
+        assert_eq!(versions.len(), 2);
+        assert!(
+            versions
+                .iter()
+                .any(|version| version.id == old_head.id && version.books == 2)
+        );
+        let reviewed = scratch.0.join("reviewed-cloud-copy");
+        changed[0] ^= 1;
+        fs::write(object, changed).unwrap();
+        assert_eq!(
+            run(
+                &client,
+                &b,
+                Action::PullVersion(reviewed.clone(), old_head.id)
+            )
+            .unwrap()
+            .downloaded,
+            Some(reviewed.clone())
+        );
+        assert_eq!(
+            Store::open(&reviewed)
+                .unwrap()
+                .default_board(&digest_file(&files.join("reading.pdf")).unwrap())
+                .unwrap()
+                .body,
+            "甲设备更新"
+        );
+        assert!(!versions.iter().any(|version| version.matches_local_base));
+    }
     assert_eq!(fs::read_dir(&revisions).unwrap().count(), 3);
 }

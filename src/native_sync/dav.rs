@@ -1,6 +1,7 @@
 use crate::store::Result;
 use std::io::Write;
 use std::path::Path;
+#[cfg(not(feature="mobile"))]
 use std::process::{Command, Stdio};
 
 const SERVER: &str = "https://dav.jianguoyun.com/dav/";
@@ -22,6 +23,8 @@ enum Request<'a> {
 pub(super) struct Dav {
     base: String,
     credentials: String,
+    #[cfg(feature="mobile")]
+    agent: ureq::Agent,
     pub account: String,
 }
 
@@ -42,12 +45,25 @@ impl Dav {
         {
             return Err("请输入坚果云邮箱和第三方应用密码。".into());
         }
+        #[cfg(feature="mobile")]
+        let credentials = {
+            use base64::Engine;
+            format!("Basic {}",base64::engine::general_purpose::STANDARD.encode(format!("{account}:{password}")))
+        };
+        #[cfg(not(feature="mobile"))]
         let credentials = format!("{account}:{password}")
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
         Ok(Self {
             base: format!("{base}{ROOT}"),
             credentials,
+            #[cfg(feature="mobile")]
+            agent: ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(std::time::Duration::from_secs(12))
+                .timeout_read(std::time::Duration::from_secs(90))
+                .timeout_write(std::time::Duration::from_secs(90))
+                .build(),
             account: account.to_ascii_lowercase(),
         })
     }
@@ -212,6 +228,52 @@ impl Dav {
         }
     }
 
+    #[cfg(feature="mobile")]
+    fn request(&self, request: Request<'_>, key: &str, output: &Path, limit: u64) -> Result<u16> {
+        use std::io::Read;
+        let method = match request {
+            Request::Probe | Request::List => "PROPFIND",
+            Request::MakeCollection => "MKCOL",
+            Request::Download => "GET",
+            Request::Upload(_) => "PUT",
+            Request::Head => "HEAD",
+        };
+        let url=self.url(key);
+        if !url.starts_with(SERVER) && !(cfg!(test) && url.starts_with("http://127.0.0.1:")) {
+            return Err("坚果云地址无效。".into());
+        }
+        let req=self.agent.request(method,&url).set("Authorization",&self.credentials);
+        let response=match request {
+            Request::Probe | Request::List => req
+                .set("Depth",if matches!(request,Request::Probe) {"0"} else {"1"})
+                .set("Content-Type","application/xml")
+                .send_bytes(LIST_BODY.as_bytes()),
+            Request::Upload(file) => {
+                let stream=std::fs::File::open(file)?;
+                req.set("If-None-Match","*")
+                    .set("Content-Length",&stream.metadata()?.len().to_string())
+                    .send(stream)
+            }
+            _=>req.call(),
+        };
+        let response=match response {
+            Ok(reply)=>reply,
+            Err(ureq::Error::Status(status,_))=>return Ok(status),
+            Err(ureq::Error::Transport(_))=>return Err("坚果云连接中断或超时。本机资料已保留，请联网后重试。".into()),
+        };
+        let code=response.status();
+        if !(200..300).contains(&code) || matches!(request,Request::Head) {return Ok(code);}
+        if response.header("Content-Length").and_then(|v|v.parse::<u64>().ok()).is_some_and(|v|v>limit){
+            return Err("坚果云响应超过预期大小。".into());
+        }
+        let mut f=std::fs::File::create(output)?;
+        let size=std::io::copy(&mut response.into_reader().take(limit.saturating_add(1)),&mut f)?;
+        if size>limit{return Err("坚果云返回的文件大小超出校验记录。".into());}
+        f.flush()?;
+        Ok(code)
+    }
+
+    #[cfg(not(feature="mobile"))]
     fn request(&self, request: Request<'_>, key: &str, output: &Path, limit: u64) -> Result<u16> {
         #[cfg(windows)]
         let mut command = {

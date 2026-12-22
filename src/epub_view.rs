@@ -1,4 +1,4 @@
-use crate::epub::{Chapter, Style};
+use crate::epub::{Chapter, ParagraphKind, Style};
 use crate::store::{Anchor, Mark, Result};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
 use objc2_app_kit::*;
@@ -13,9 +13,26 @@ use objc2_quartz_core::{
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
-const TOP_MARGIN: f64 = 38.0;
-const FOOT_MARGIN: f64 = 40.0;
-const SPREAD_WIDTH: f64 = 965.0;
+fn paragraph_gaps(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut previous_break = false;
+    text.encode_utf16().enumerate().filter_map(move |(offset, unit)| {
+        let newline = unit == u16::from(b'\n');
+        let blank = newline && previous_break;
+        previous_break = newline;
+        blank.then_some(offset)
+    })
+}
+
+#[test]
+fn paragraph_gaps_follow_utf16_anchors() {
+    let text = "读📖\n\n原文\n单换行\n\n后记";
+    assert_eq!(paragraph_gaps(text).collect::<Vec<_>>(), vec![4, 12]);
+}
+
+const TOP_MARGIN: f64 = 42.0;
+const FOOT_MARGIN: f64 = 46.0;
+const COMFORTABLE_LINE: f64 = 318.0;
+const WRITING_LINE: f64 = 400.0;
 
 #[derive(Clone, Copy)]
 struct Page {
@@ -168,7 +185,23 @@ impl Leaf {
     }
 }
 
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Preferences(pub [usize; 6]);
+
+impl Preferences {
+    pub fn normalized(mut self) -> Self {
+        for (n, limit) in self.0.iter_mut().zip([3, 6, 3, 3, 5, 3]) {
+            if *n >= limit {
+                *n = 0
+            }
+        }
+        self
+    }
+}
+
 pub struct Reader {
+    pub(crate) style: Cell<Preferences>,
+    notes: RefCell<Vec<(NSRange, String)>>,
     pub view: Retained<NSBox>,
     pub(crate) left: Leaf,
     pub(crate) right: Leaf,
@@ -182,7 +215,12 @@ pub struct Reader {
     canonical: RefCell<Retained<NSString>>,
     offset: Cell<usize>,
     pages: RefCell<Vec<Page>>,
+    page_measure: Cell<NSSize>,
+    // One previous pagination of this chapter only. No original text or images.
+    alternate: RefCell<Option<(NSSize, Vec<Page>)>>,
+    last_turn: Cell<Option<std::time::Instant>>,
     layout_size: Cell<NSSize>,
+    writing: Cell<bool>,
     image_only: Cell<bool>,
     columns: Cell<usize>,
     selection_side: Cell<usize>,
@@ -193,21 +231,30 @@ impl Reader {
     pub fn new(owner: &crate::app::Controller, frame: NSRect, secondary: bool) -> Self {
         let mtm = owner.mtm();
         let view =
-            crate::appearance::surface(mtm, frame, &crate::appearance::color(0xe9ede7, 0x303832));
+            crate::appearance::surface(mtm, frame, &crate::appearance::color(0xeceee9, 0x292e28));
         view.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         view.setPostsFrameChangedNotifications(true);
-        let paper =
-            crate::appearance::surface(mtm, NSRect::ZERO, &crate::reader_header::header_paper());
+        let paper = crate::appearance::bordered_surface(
+            mtm,
+            NSRect::ZERO,
+            &crate::appearance::color(0xfffdf6, 0x302e26),
+            &crate::appearance::color(0xe3dfd1, 0x454137),
+            2.0,
+        );
         view.addSubview(&paper);
         let spread_view = NSView::initWithFrame(mtm.alloc(), NSRect::ZERO);
         spread_view.setWantsLayer(true);
         if let Some(layer) = spread_view.layer() {
             layer.setMasksToBounds(true);
         }
-        let spine = crate::appearance::surface(mtm, NSRect::ZERO, &crate::reader_header::rule());
+        let spine = crate::appearance::surface(
+            mtm,
+            NSRect::ZERO,
+            &crate::appearance::color(0xeae4d7, 0x454137),
+        );
         paper.addSubview(&spine);
         paper.addSubview(&spread_view);
         let footer = NSTextField::labelWithString(&crate::app::ns(""), mtm);
@@ -226,7 +273,7 @@ impl Reader {
         ]
         .map(|(step, icon, label)| {
             let edge = crate::app::button(owner, "", sel!(turnEpubLeaf:), NSRect::ZERO);
-            crate::appearance::toolbar_button(&edge);
+            crate::appearance::reader_action(&edge);
             crate::appearance::add_icon(&edge, icon);
             edge.setAccessibilityLabel(Some(&crate::app::ns(label)));
             edge.setToolTip(Some(&crate::app::ns(label)));
@@ -252,12 +299,18 @@ impl Reader {
             spine,
             footer,
             edges,
+            style: Cell::default(),
+            notes: RefCell::default(),
             wheel: RefCell::new(WheelTurn::default()),
             storage,
             canonical: RefCell::new(NSString::from_str("")),
             offset: Cell::new(0),
             pages: RefCell::new(Vec::new()),
+            page_measure: Cell::new(NSSize::ZERO),
+            alternate: RefCell::new(None),
+            last_turn: Cell::new(None),
             layout_size: Cell::new(NSSize::ZERO),
+            writing: Cell::new(false),
             image_only: Cell::new(false),
             columns: Cell::new(1),
             selection_side: Cell::new(0),
@@ -277,18 +330,43 @@ impl Reader {
         self.image_only.set(image_only);
         let value =
             NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &source);
-        let serif = NSString::from_str("Songti SC");
-        let regular = NSFont::fontWithName_size(&serif, 18.0)
-            .unwrap_or_else(|| NSFont::systemFontOfSize(18.0));
-        let large = NSFont::fontWithName_size(&serif, 25.0)
-            .unwrap_or_else(|| NSFont::systemFontOfSize(25.0));
+        let [font, sz, spacing, _, theme, _] = self.style.get().normalized().0;
+        let size = [18.0, 14.0, 16.0, 20.0, 22.0, 25.0][sz];
+        let serif = NSString::from_str(["Songti SC", "PingFang SC", "Kaiti SC"][font]);
+        let regular = NSFont::fontWithName_size(&serif, size)
+            .unwrap_or_else(|| NSFont::systemFontOfSize(size));
+        let large = NSFont::fontWithName_size(&serif, size + 7.0)
+            .unwrap_or_else(|| NSFont::systemFontOfSize(size + 7.0));
+        let (paper, ink, desk, muted) = [
+            (0xfffdf6, 0x28332c, 0xeceee9, 0x687871),
+            (0xfff9ec, 0x39332b, 0xeee8dd, 0x756a55),
+            (0xffffff, 0x252a28, 0xecefef, 0x65716a),
+            (0xe5e7e6, 0x292f2d, 0xd4d8d6, 0x59635e),
+            (0x222724, 0xdce1d8, 0x191e1b, 0xb2c1b6),
+        ][theme];
+        let color =
+            |day, night| crate::appearance::color(day, if theme == 0 { night } else { day });
+        let text_ink = color(ink, 0xdce1d8);
+        let subtle = color(muted, 0xb0beb5);
+        self.view.setFillColor(&color(desk, 0x1c211e));
+        self.paper.setFillColor(&color(paper, 0x242a26));
+        self.paper.setBorderColor(&color(desk, 0x3a443d));
+        self.spine.setFillColor(&color(desk, 0x3a443d));
+        self.footer.setTextColor(Some(&subtle));
+        for edge in &self.edges {
+            edge.setContentTintColor(Some(&subtle));
+        }
         let fonts = NSFontManager::sharedFontManager(self.left.text.mtm());
         let heading = fonts.convertFont_toHaveTrait(&large, NSFontTraitMask::BoldFontMask);
         let bold = fonts.convertFont_toHaveTrait(&regular, NSFontTraitMask::BoldFontMask);
         let italic = fonts.convertFont_toHaveTrait(&regular, NSFontTraitMask::ItalicFontMask);
-        let code = NSFont::monospacedSystemFontOfSize_weight(15.0, unsafe { NSFontWeightRegular });
-        let paragraph = NSMutableParagraphStyle::new();
-        paragraph.setLineSpacing(5.0);
+        let code = NSFont::monospacedSystemFontOfSize_weight((size * 0.9).round(), unsafe { NSFontWeightRegular });
+        let line_style = || {
+            let style = NSMutableParagraphStyle::new();
+            style.setLineSpacing((size * [0.39, 0.22, 0.56][spacing]).round());
+            style
+        };
+        let paragraph = line_style();
         if image_only {
             paragraph.setAlignment(NSTextAlignment::Center);
         }
@@ -297,11 +375,7 @@ impl Reader {
             unsafe {
                 value.addAttribute_value_range(NSFontAttributeName, &regular, all);
                 value.addAttribute_value_range(NSParagraphStyleAttributeName, &paragraph, all);
-                value.addAttribute_value_range(
-                    NSForegroundColorAttributeName,
-                    &crate::appearance::color(0x28332c, 0xe5e5d9),
-                    all,
-                );
+                value.addAttribute_value_range(NSForegroundColorAttributeName, &text_ink, all);
             }
         }
         for run in &chapter.runs {
@@ -318,6 +392,47 @@ impl Reader {
                     font,
                     NSRange::new(run.start, run.len),
                 );
+            }
+        }
+        let heading_paragraph = line_style();
+        heading_paragraph.setParagraphSpacing((size * 0.4).round());
+        let indented = line_style();
+        indented.setFirstLineHeadIndent(size * 2.0);
+        indented.setAlignment(NSTextAlignment::Justified);
+        let quote = line_style();
+        quote.setFirstLineHeadIndent(20.0);
+        quote.setHeadIndent(20.0);
+        quote.setTailIndent(-14.0);
+        for run in &chapter.paragraphs {
+            if image_only {
+                break;
+            }
+            let paragraph = match run.kind {
+                ParagraphKind::Heading => &heading_paragraph,
+                ParagraphKind::Indented => &indented,
+                ParagraphKind::Quote => &quote,
+            };
+            unsafe {
+                value.addAttribute_value_range(
+                    NSParagraphStyleAttributeName,
+                    paragraph,
+                    NSRange::new(run.start, run.len),
+                );
+            }
+        }
+        // Blank separator lines should not cost a full line of text. Preserve every
+        // UTF-16 code unit so existing highlights and drag selections still match.
+        if !image_only {
+            let gap = NSMutableParagraphStyle::new();
+            let height = (size * [0.44, 0.25, 0.65][spacing]).round();
+            gap.setMinimumLineHeight(height);
+            gap.setMaximumLineHeight(height);
+            for offset in paragraph_gaps(&chapter.text) {
+                unsafe {
+                    value.addAttribute_value_range(
+                        NSParagraphStyleAttributeName, &gap, NSRange::new(offset, 1),
+                    );
+                }
             }
         }
         let width = (self.view.bounds().size.width - 90.0).clamp(100.0, 570.0);
@@ -346,7 +461,8 @@ impl Reader {
             images.push((illustration.start, attachment));
         }
         let invisible = NSString::from_str("\u{200b}");
-        let note_color = crate::reader_header::muted();
+        let note_color = subtle;
+        let mut notes = Vec::new();
         for note in &chapter.footnotes {
             let range = NSRange::new(note.start, note.len);
             let marker = format!("⁕{}", "\u{200b}".repeat(note.len - 1));
@@ -365,6 +481,7 @@ impl Reader {
             unsafe {
                 value.addAttribute_value_range(NSForegroundColorAttributeName, &note_color, range);
                 if !note.text.is_empty() {
+                    notes.push((range, note.text.clone()));
                     value.addAttribute_value_range(
                         NSToolTipAttributeName,
                         &NSString::from_str(&note.text),
@@ -373,21 +490,41 @@ impl Reader {
                 }
             }
         }
+        for note in &chapter.link_notes {
+            let range = NSRange::new(note.start, note.len);
+            if range.length == 0 || range.location + range.length > value.length() {
+                continue;
+            }
+            unsafe {
+                value.addAttribute_value_range(NSForegroundColorAttributeName, &note_color, range);
+                value.addAttribute_value_range(
+                    NSToolTipAttributeName,
+                    &NSString::from_str(&note.text),
+                    range,
+                );
+            }
+            notes.push((range, note.text.clone()));
+        }
+        self.notes.replace(notes);
         self.images.replace(images);
         self.canonical.replace(source);
+        self.page_measure.set(NSSize::ZERO);
+        self.alternate.take();
         self.storage.setAttributedString(&value);
         self.layout_size.set(NSSize::ZERO);
         self.set_selection(0, NSRange::new(0, 0));
-        for item in highlights {
-            self.highlight(&item.anchor, item.color);
-        }
+        self.replace_highlights(highlights);
         self.scroll_to(location);
     }
 
     pub fn clear(&self) {
+        self.notes.borrow_mut().clear();
         self.offset.set(0);
         self.layout_size.set(NSSize::ZERO);
         self.pages.borrow_mut().clear();
+        self.page_measure.set(NSSize::ZERO);
+        self.alternate.take();
+        self.last_turn.set(None);
         self.images.borrow_mut().clear();
         self.left.clip.ivars().set(0.0);
         self.right.clip.ivars().set(0.0);
@@ -431,6 +568,25 @@ impl Reader {
         }
         let range = NSRange::new(anchor.start, anchor.len);
         (string.substringWithRange(range).to_string() == anchor.quote).then_some(range)
+    }
+
+    pub fn replace_highlights(&self, marks: &[Mark]) {
+        // Reapply in database order so archiving a mark reveals underlying colors.
+        let all = NSRange::new(0, self.storage.length());
+        for leaf in [&self.left, &self.right] {
+            leaf.layout.removeTemporaryAttribute_forCharacterRange(
+                unsafe { NSBackgroundColorAttributeName }, all,
+            );
+        }
+        for mark in marks {
+            self.highlight(&mark.anchor, mark.color);
+        }
+    }
+
+    pub fn change_geometry(&self, style: Preferences) {
+        self.style.set(style);
+        self.layout_size.set(NSSize::ZERO);
+        self.scroll_to(self.offset.get());
     }
 
     pub fn highlight(&self, anchor: &Anchor, tint: usize) {
@@ -613,6 +769,37 @@ impl Reader {
         self.set_selection(0, NSRange::new(0, 0));
     }
 
+    pub fn footnote_at(&self, at: NSPoint) -> Option<(NSRect, String)> {
+        if self.notes.borrow().is_empty() || self.view.isHidden() {
+            return None;
+        }
+        let leaf = [&self.left, &self.right]
+            .into_iter()
+            .find(|l| l.contains(at))?;
+        let pt = leaf.text.convertPoint_fromView(at, None);
+        let o = leaf.text.textContainerOrigin();
+        let glyph = unsafe {
+            leaf.layout
+                .glyphIndexForPoint_inTextContainer_fractionOfDistanceThroughGlyph(
+                    NSPoint::new(pt.x - o.x, pt.y - o.y),
+                    &leaf.container,
+                    std::ptr::null_mut(),
+                )
+        };
+        if glyph >= leaf.layout.numberOfGlyphs() {
+            return None;
+        }
+        let idx = leaf.layout.characterIndexForGlyphAtIndex(glyph);
+        let notes = self.notes.borrow();
+        let (range, body) = notes
+            .iter()
+            .find(|(r, _)| idx >= r.location && idx < r.location + r.length)?;
+        let mut rects = Vec::new();
+        Self::append_rects(leaf, *range, &mut rects);
+        let rect = rects.into_iter().find(|r| contains(*r, at))?;
+        Some((self.view.convertRect_fromView(rect, None), body.clone()))
+    }
+
     pub fn drag_at(
         &self,
         window_point: NSPoint,
@@ -709,6 +896,16 @@ impl Reader {
     }
 
     pub fn begin_turn(&self, step: isize) {
+        let now = std::time::Instant::now();
+        if self.last_turn.replace(Some(now)).is_some_and(|previous| {
+            now.duration_since(previous) < std::time::Duration::from_millis(120)
+        }) {
+            // Keep every turn but avoid compositing stale intermediate pages.
+            if let Some(layer) = self.spread_view.layer() {
+                layer.removeAnimationForKey(&crate::app::ns("epubPageTurn"));
+            }
+            return;
+        }
         let workspace = NSWorkspace::sharedWorkspace();
         let selector = sel!(accessibilityDisplayShouldReduceMotion);
         if workspace.respondsToSelector(selector)
@@ -726,7 +923,7 @@ impl Reader {
             };
             slide.setType(unsafe { kCATransitionPush });
             slide.setSubtype(Some(direction));
-            slide.setDuration(0.16);
+            slide.setDuration(0.12);
             layer.addAnimation_forKey(&slide, Some(&crate::app::ns("epubPageTurn")));
         }
     }
@@ -738,7 +935,7 @@ impl Reader {
         let index = self.spread_start(&pages);
         let sheet = self.spread_view.bounds().size;
         let leaf_width = sheet.width / self.columns.get() as f64;
-        let (inset, width) = Self::text_width(leaf_width);
+        let (inset, width) = self.text_width(leaf_width);
         if let Some(page) = pages.get(index) {
             self.left.present(page, sheet, inset, width);
         }
@@ -747,30 +944,52 @@ impl Reader {
             .flatten();
         if let Some(page) = second {
             self.right.present(page, sheet, leaf_width + inset, width);
-        } else if !self.right.scroll.isHidden() {
-            let right_was_focused = self
-                .right
-                .text
-                .window()
-                .and_then(|window| window.firstResponder())
-                .is_some_and(|responder| {
-                    responder
-                        .downcast_ref::<NSTextView>()
-                        .is_some_and(|text| std::ptr::eq(text, &*self.right.text))
-                });
-            if self.selection_side.get() == 1 {
-                let selected = NSTextInputClient::selectedRange(&*self.right.text);
-                self.set_selection(0, selected);
+            self.right.scroll.setHidden(false);
+        }
+
+        // Both leaves share text storage but have separate selections.
+        // Move the selection and keyboard focus with the quoted passage.
+        let active = self.active_text();
+        let selected = NSTextInputClient::selectedRange(active);
+        let side = if second.is_none() {
+            0
+        } else if selected.length > 0 {
+            match self.page_index(&pages, selected.location).checked_sub(index) {
+                Some(side @ 0..=1) => side,
+                _ => self.selection_side.get(),
             }
-            if right_was_focused && let Some(window) = self.left.text.window() {
-                window.makeFirstResponder(Some(&self.left.text));
+        } else {
+            self.selection_side.get()
+        };
+        let hiding_right = second.is_none() && !self.right.scroll.isHidden();
+        drop(pages);
+        if side != self.selection_side.get() || hiding_right {
+            let window = active.window();
+            let focused = window.as_ref().is_some_and(|w| {
+                w.firstResponder().is_some_and(|r| {
+                    r.downcast_ref::<NSTextView>().is_some_and(|t| {
+                        std::ptr::eq(t, active) || (hiding_right && std::ptr::eq(t, &*self.right.text))
+                    })
+                })
+            });
+            if side != self.selection_side.get() {
+                self.set_selection(side, selected);
+            }
+            if focused && let Some(window) = window {
+                window.makeFirstResponder(Some(self.active_text()));
             }
         }
-        self.right.scroll.setHidden(second.is_none());
+        if hiding_right {
+            self.right.scroll.setHidden(true);
+        }
     }
 
     pub fn set_progress(&self, label: &str) {
         self.footer.setStringValue(&crate::app::ns(label));
+    }
+
+    pub fn progress_text(&self) -> String {
+        self.footer.stringValue().to_string()
     }
 
     fn page_index(&self, pages: &[Page], offset: usize) -> usize {
@@ -808,6 +1027,72 @@ impl Reader {
         self.page_range(&self.pages.borrow(), page)
     }
 
+    // Check actual AppKit line geometry, not just adjacent page offsets.
+    pub fn rehearsal_verify_spread(&self) -> Result<()> {
+        let source = self.canonical.borrow();
+        let Some((first, last)) = self.visible_text_bounds() else {
+            return Err("no text after resizing".into());
+        };
+        if !(first..=last).contains(&self.offset.get().min(source.length().saturating_sub(1))) {
+            return Err("reading position lost after resizing".into());
+        }
+        for (side, page) in self.visible_pages().enumerate() {
+            let leaf = if side == 0 { &self.left } else { &self.right };
+            let range = self.rehearsal_visible_text(side).ok_or("missing EPUB leaf")?;
+            leaf.layout.ensureLayoutForCharacterRange(range);
+            let bounds = leaf.text.visibleRect();
+            let origin = leaf.text.textContainerOrigin();
+            let glyphs = unsafe {
+                leaf.layout.glyphRangeForCharacterRange_actualCharacterRange(range, std::ptr::null_mut())
+            };
+            let mut glyph = glyphs.location;
+            while glyph < glyphs.location + glyphs.length {
+                let mut run = NSRange::new(0, 0);
+                let line = unsafe {
+                    leaf.layout.lineFragmentUsedRectForGlyphAtIndex_effectiveRange(glyph, &mut run)
+                };
+                let next = run.location + run.length;
+                if next <= glyph {
+                    return Err("non-advancing EPUB line".into());
+                }
+                let start = leaf.layout.characterIndexForGlyphAtIndex(glyph);
+                let end = if next >= leaf.layout.numberOfGlyphs() {
+                    source.length()
+                } else {
+                    leaf.layout.characterIndexForGlyphAtIndex(next)
+                };
+                let top = line.origin.y + origin.y;
+                if (line.origin.x + origin.x + line.size.width > bounds.origin.x + bounds.size.width + 1.0
+                    || top < bounds.origin.y - 1.0
+                    || top + line.size.height > bounds.origin.y + bounds.size.height + 1.0
+                    || run.location < glyphs.location || next > glyphs.location + glyphs.length)
+                    && !source.substringWithRange(NSRange::new(start, end-start)).to_string().trim().is_empty()
+                {
+                    return Err(format!("EPUB clipped text: viewport {:?}, page {page} side {side}, {range:?} line {start}..{end}, {line:?} {origin:?} clip {bounds:?}", self.view.bounds()).into());
+                }
+                glyph = next;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn visible_text_bounds(&self) -> Option<(usize, usize)> {
+        let visible = self.visible_pages();
+        let pages = self.pages.borrow();
+        let first = self.page_range(&pages, visible.start)?;
+        let last = self.page_range(&pages, visible.end.checked_sub(1)?)?;
+        Some((
+            first.location,
+            last.location + last.length.saturating_sub(1),
+        ))
+    }
+
+    pub fn set_writing(&self, writing: bool) {
+        if self.writing.replace(writing) != writing {
+            self.layout_size.set(NSSize::ZERO);
+        }
+    }
+
     pub fn turn_page(&self, step: isize) -> bool {
         self.refresh_pagination();
         let target = {
@@ -823,6 +1108,29 @@ impl Reader {
             self.scroll_to(target);
         }
         target.is_some()
+    }
+
+    // During a live drag, fit the existing spread as a unit. Re-typesetting
+    // a long chapter on every mouse event blocks AppKit on the main thread.
+    pub fn fit_live_spread(&self) {
+        let size = self.view.bounds().size;
+        let sheet = self.spread_view.bounds().size;
+        if sheet.width < 1.0 || sheet.height < 1.0 {
+            return;
+        }
+        let scale = ((size.width - 8.0).max(1.0) / sheet.width)
+            .min((size.height - 8.0).max(1.0) / sheet.height)
+            .min(1.0);
+        let width = sheet.width * scale;
+        let height = sheet.height * scale;
+        self.paper.setFrame(crate::app::rect(
+            (size.width - width) * 0.5, (size.height - height) * 0.5, width, height,
+        ));
+        self.paper.setBoundsSize(sheet);
+        for edge in &self.edges {
+            edge.setHidden(true);
+        }
+        self.layout_size.set(NSSize::ZERO);
     }
 
     pub fn refresh_pagination(&self) {
@@ -845,8 +1153,10 @@ impl Reader {
         )
     }
 
-    fn text_width(leaf_width: f64) -> (f64, f64) {
-        let inset = (leaf_width * 0.11).clamp(18.0, 60.0).min(leaf_width * 0.24);
+    fn text_width(&self, leaf_width: f64) -> (f64, f64) {
+        let inset = (leaf_width * [0.11, 0.065, 0.15][self.style.get().normalized().0[3]])
+            .clamp(14.0, 80.0)
+            .min(leaf_width * 0.24);
         (inset, (leaf_width - 2.0 * inset).max(1.0))
     }
 
@@ -855,7 +1165,20 @@ impl Reader {
         if self.layout_size.replace(size) == size {
             return;
         }
-        let columns = if size.width >= SPREAD_WIDTH && !self.image_only.get() {
+        let spread = Self::paper_frame(size, 2);
+        let (_, measure) = self.text_width(spread.size.width / 2.0);
+        let minimum = if self.writing.get() {
+            WRITING_LINE
+        } else {
+            COMFORTABLE_LINE
+        };
+        let [_, sz, _, _, _, mode] = self.style.get().normalized().0;
+        let min_line = if mode == 2 {
+            210.0
+        } else {
+            minimum * [1.0, 0.95, 0.97, 1.03, 1.08, 1.16][sz]
+        };
+        let columns = if mode != 1 && measure >= min_line && !self.image_only.get() {
             2
         } else {
             1
@@ -863,9 +1186,14 @@ impl Reader {
         self.columns.set(columns);
         let paper = Self::paper_frame(size, columns);
         self.paper.setFrame(paper);
+        self.paper.setBoundsSize(paper.size);
         self.spread_view.setFrame(self.paper.bounds());
-        self.footer
-            .setFrame(crate::app::rect(0.0, 11.0, paper.size.width, 17.0));
+        self.footer.setFrame(crate::app::rect(
+            12.0,
+            12.0,
+            (paper.size.width - 24.0).max(1.0),
+            18.0,
+        ));
         self.spine.setFrame(crate::app::rect(
             (paper.size.width / 2.0).floor(),
             25.0,
@@ -890,7 +1218,7 @@ impl Reader {
             edge.setHidden(gutter < 18.0);
         }
         let height = (paper.size.height - TOP_MARGIN - FOOT_MARGIN).max(1.0);
-        let (_, width) = Self::text_width(paper.size.width / columns as f64);
+        let (_, width) = self.text_width(paper.size.width / columns as f64);
         self.left.set_width(width, height);
         if columns == 2 {
             self.right.set_width(width, height);
@@ -921,10 +1249,36 @@ impl Reader {
                 }
             }
         }
+        let measure = NSSize::new(width, height);
+        let old = self.page_measure.replace(measure);
+        if old != measure || self.pages.borrow().is_empty() {
+            let mut pages = self.pages.borrow_mut();
+            // A resized attachment changes the line metrics; always measure it.
+            let reusable = self.images.borrow().is_empty() && old.width == width;
+            let cached = self.alternate.take().filter(|(key, _)| reusable && *key == measure);
+            if reusable && old != NSSize::ZERO && !pages.is_empty() && pages.len() <= 8192 {
+                self.alternate.replace(Some((old, std::mem::take(&mut *pages))));
+            }
+            if let Some((_, saved)) = cached {
+                *pages = saved;
+            } else {
+                self.measure_pages(height, &mut pages);
+            }
+        }
+        let end = self.pages.borrow().last().map_or(height, |page| {
+            page.bottom + self.left.text.textContainerInset().height
+        }).ceil().max(height);
+        self.left.text.setFrameSize(NSSize::new(width, end));
+        if columns == 2 {
+            self.right.text.setFrameSize(NSSize::new(width, end));
+        }
+    }
+
+    fn measure_pages(&self, height: f64, pages: &mut Vec<Page>) {
         let layout = &self.left.layout;
+        let source = self.canonical.borrow();
         layout.ensureLayoutForTextContainer(&self.left.container);
         let origin = self.left.text.textContainerOrigin().y;
-        let mut pages = self.pages.borrow_mut();
         pages.clear();
         let last_glyph = layout.numberOfGlyphs();
         let mut glyph = 0;
@@ -946,26 +1300,62 @@ impl Reader {
                 let offset = if pages.is_empty() {
                     0
                 } else {
-                    layout.characterIndexForGlyphAtIndex(glyph)
+                    let start = layout.characterIndexForGlyphAtIndex(glyph);
+                    let stop = if end == last_glyph {
+                        source.length()
+                    } else {
+                        layout.characterIndexForGlyphAtIndex(end)
+                    };
+                    if stop > start
+                        && source
+                            .substringWithRange(NSRange::new(start, stop - start))
+                            .to_string()
+                            .trim()
+                            .is_empty()
+                    {
+                        glyph = end;
+                        continue;
+                    }
+                    start
                 };
-                pages.push(Page {
-                    offset,
-                    top,
-                    bottom,
-                });
+                // A short paragraph tail by itself at the top of a leaf is hard
+                // to follow. Move the preceding line with it when both fit.
+                // Only inspect page boundaries, never rewrite the text storage.
+                let mut next = Page { offset, top, bottom };
+                if let Some(previous) = pages.last_mut()
+                    && offset > previous.offset
+                    && glyph > 0
+                    && source.characterAtIndex(offset - 1) != u16::from(b'\n')
+                {
+                    let stop = if end == last_glyph {
+                        source.length()
+                    } else {
+                        layout.characterIndexForGlyphAtIndex(end)
+                    };
+                    if stop > offset && stop - offset <= 9
+                        && (stop == source.length()
+                            || source.characterAtIndex(stop - 1) == u16::from(b'\n'))
+                    {
+                        let mut prior = NSRange::new(0, 0);
+                        let prior_frame = unsafe {
+                            layout.lineFragmentRectForGlyphAtIndex_effectiveRange(
+                                glyph - 1, &mut prior,
+                            )
+                        };
+                        let prior_top = prior_frame.origin.y + origin;
+                        let prior_start = layout.characterIndexForGlyphAtIndex(prior.location);
+                        if prior_start > previous.offset && prior_top > previous.top
+                            && bottom - prior_top <= height
+                        {
+                            previous.bottom = prior_top;
+                            next.offset = prior_start;
+                            next.top = prior_top;
+                        }
+                    }
+                }
+                pages.push(next);
             }
             glyph = end;
-        }
-        let end = pages
-            .last()
-            .map_or(height, |page| {
-                page.bottom + self.left.text.textContainerInset().height
-            })
-            .ceil()
-            .max(height);
-        self.left.text.setFrameSize(NSSize::new(width, end));
-        if columns == 2 {
-            self.right.text.setFrameSize(NSSize::new(width, end));
         }
     }
 }

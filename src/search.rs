@@ -1,9 +1,8 @@
 use crate::epub::Publication;
 use crate::pdf;
-use crate::store::{Anchor, BookFormat, DATABASE, Result, Store};
+use crate::store::{Anchor, BookFormat, Result, Store};
 use objc2::{MainThreadMarker, rc::autoreleasepool};
 use objc2_foundation::{NSRange, NSString, NSStringCompareOptions};
-use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -170,11 +169,8 @@ fn find(request: &Request, mtm: MainThreadMarker) -> Result<Report> {
         }
         BookFormat::Pdf => {
             let doc = pdf::open(&request.path, mtm)?;
-            let db = Connection::open_with_flags(
-                request.profile.join(DATABASE),
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            db.busy_timeout(Duration::from_millis(300))?;
+            let store=Store::open_existing_read_only(&request.profile)?;
+            store.db.busy_timeout(Duration::from_millis(300))?;
             let page_count = unsafe { doc.pageCount() };
             for index in 0..page_count {
                 autoreleasepool(|_| {
@@ -211,7 +207,7 @@ fn find(request: &Request, mtm: MainThreadMarker) -> Result<Report> {
                         }
                     }
                     if hits.len() == before {
-                        match Store::read_cached_ocr(&db, &request.book, index) {
+                        match store.cached_ocr(&request.book, index) {
                             Ok(Some(ocr)) if ocr.usable() => {
                                 let limit = MAX_RESULTS + 1 - hits.len();
                                 hits.extend(ocr.search(index, &needle, limit));
@@ -245,15 +241,25 @@ fn find(request: &Request, mtm: MainThreadMarker) -> Result<Report> {
 
 pub(crate) fn has_native_text(body: Option<&NSString>) -> bool {
     body.is_some_and(|body| {
-        body.length() >= 10
-            && body
-                .to_string()
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .take(10)
-                .count()
-                >= 10
+        body.length() >= 10 && plausible_native_text(&body.to_string())
     })
+}
+
+fn plausible_native_text(body:&str)->bool {
+    let mut useful=0;
+    let mut invalid=0;
+    for c in body.chars().filter(|c|!c.is_whitespace()).take(1024) {
+        if matches!(c, '\u{fffd}'|'\u{e000}'..='\u{f8ff}'|'\u{0}') { invalid+=1; }
+        else if c.is_alphanumeric() { useful+=1; }
+    }
+    useful >= 5 && invalid*3 < useful
+}
+
+#[test]
+fn broken_native_layers_trigger_scan() {
+    assert!(!plausible_native_text("。，，，。；。。。？　％"));
+    assert!(!plausible_native_text(&"\u{fffd}".repeat(40)));
+    assert!(plausible_native_text("这里是一段中文论文的正文。"));
 }
 
 pub(crate) fn ranges<'a>(

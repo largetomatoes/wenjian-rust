@@ -209,7 +209,7 @@ fn note_rows(store: &Store, book: &str, query: &str) -> Result<Vec<Row>> {
         "SELECT NULL AS id,b.reading_note_title AS title,COALESCE(d.body,n.body,'') AS body,
            MAX(COALESCE(d.updated_at,0),COALESCE(n.saved_at,0)) AS updated
          FROM books b LEFT JOIN boards n ON n.book_id=b.id LEFT JOIN drafts d ON d.book_id=b.id WHERE b.id=?1
-         UNION ALL SELECT id,title,COALESCE(draft,body),updated_at FROM reading_boards WHERE book_id=?1
+         UNION ALL SELECT id,title,COALESCE(draft,body),updated_at FROM reading_boards WHERE book_id=?1 AND plugin_archived_at IS NULL
          ORDER BY updated DESC,id DESC",
     )?;
     let mut rows = statement.query([book])?;
@@ -280,7 +280,7 @@ fn excerpt_rows(store: &Store, book: &str, query: &str, limit: usize) -> Result<
                         ORDER BY c.start_page DESC LIMIT 1),'') chapter
            FROM marks m JOIN books b ON b.id=m.book_id
            LEFT JOIN process_note_at_mark p ON p.mark_id=m.id LEFT JOIN zotero_annotations z ON z.mark_id=m.id
-           WHERE m.book_id=?1 AND length(trim(m.quote))>0
+           WHERE m.book_id=?1 AND m.plugin_archived_at IS NULL AND b.plugin_archived_at IS NULL AND length(trim(m.quote))>0
          )
          SELECT id,quote,annotation,page,format,chapter FROM candidates
          WHERE ?2='' OR instr(lower(quote),?2)>0 OR instr(lower(annotation),?2)>0 OR instr(lower(chapter),?2)>0

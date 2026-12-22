@@ -6,7 +6,7 @@ use crate::{
 };
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained, runtime::Sel, sel};
 use objc2_app_kit::*;
-use objc2_foundation::{NSPoint, NSRect};
+use objc2_foundation::NSRect;
 
 pub fn settings(owner: &Controller, host: &NSView) -> Retained<Overlay> {
     use NSAutoresizingMaskOptions as A;
@@ -16,29 +16,22 @@ pub fn settings(owner: &Controller, host: &NSView) -> Retained<Overlay> {
     let paper = appearance::color(0xfffefa, 0x2a322b);
     let line = appearance::color(0xdce3d6, 0x3d493c);
     let ink = appearance::color(0x40594c, 0xcbdcd2);
-    let muted = appearance::color(0x718268, 0xb0bda7);
-    let heading = appearance::surface(m, rect(0.0, 564.0, 600.0, 114.0), &fill);
+    let muted = appearance::color(0x607363, 0xb0bda7);
+    let heading = appearance::surface(m, rect(0.0, 610.0, 600.0, 68.0), &fill);
     heading.setIdentifier(Some(&ns("workspace-settings-heading")));
     heading.setAutoresizingMask(A::ViewWidthSizable | A::ViewMinYMargin);
     content.addSubview(&heading);
     let bar = appearance::surface(m, rect(0.0, 0.0, 600.0, 1.0), &line);
     bar.setAutoresizingMask(A::ViewWidthSizable);
     heading.addSubview(&bar);
-    heading.addSubview(&label(
-        m,
-        "问 间",
-        rect(32.0, 62.0, 105.0, 22.0),
-        12.0,
-        &muted,
-    ));
-    let title = label(m, "设置", rect(32.0, 24.0, 154.0, 32.0), 24.0, &ink);
-    title.setFont(Some(&NSFont::boldSystemFontOfSize(24.0)));
+    let title = label(m, "设置", rect(27.0, 19.0, 154.0, 32.0), 21.0, &ink);
+    title.setFont(Some(&NSFont::boldSystemFontOfSize(21.0)));
     heading.addSubview(&title);
     let close = button(
         owner,
         "",
         sel!(closeWorkspaceSettings:),
-        rect(548.0, 68.0, 34.0, 32.0),
+        rect(548.0, 18.0, 34.0, 32.0),
     );
     appearance::toolbar_button(&close);
     appearance::add_icon(&close, "xmark");
@@ -46,11 +39,11 @@ pub fn settings(owner: &Controller, host: &NSView) -> Retained<Overlay> {
     close.setKeyEquivalent(&ns("\u{1b}"));
     close.setAutoresizingMask(A::ViewMinXMargin);
     heading.addSubview(&close);
-    let scroll = NSScrollView::initWithFrame(m.alloc(), rect(0.0, 0.0, 600.0, 564.0));
+    let scroll = NSScrollView::initWithFrame(m.alloc(), rect(0.0, 0.0, 600.0, 610.0));
     scroll.setDrawsBackground(true);
     scroll.setBackgroundColor(&fill);
     scroll.setHasVerticalScroller(true);
-    scroll.setAutohidesScrollers(false);
+    scroll.setAutohidesScrollers(true);
     scroll.setAutoresizingMask(A::ViewHeightSizable | A::ViewWidthSizable);
     content.addSubview(&scroll);
     let groups = [
@@ -66,9 +59,9 @@ pub fn settings(owner: &Controller, host: &NSView) -> Retained<Overlay> {
                 ),
                 (
                     "自动同步",
-                    "本机自动保存照常进行。当前试用版使用本机资料。",
+                    "选择坚果云后台上传本机改动的间隔",
                     "clock",
-                    sel!(openWorkspacePreference:),
+                    sel!(configureAutoSync:),
                     Preference::Sync,
                 ),
                 (
@@ -128,27 +121,29 @@ pub fn settings(owner: &Controller, host: &NSView) -> Retained<Overlay> {
             ][..],
         ),
     ];
-    let group_height = 92.0
-        + groups
-            .iter()
-            .map(|(_, rows)| 55.0 + 78.0 * rows.len() as f64)
-            .sum::<f64>();
-    let doc = NSView::initWithFrame(m.alloc(), rect(0.0, 0.0, 590.0, group_height));
+    // Use a top-origin document so sheet resizing preserves the visible section.
+    const ROW: f64 = 66.0;
+    let group_height = 84.0 + groups.iter()
+        .map(|(_, rows)| 46.0 + ROW * rows.len() as f64)
+        .sum::<f64>();
+    let doc = crate::reading_shelf_rail::ShelfList::new(
+        m, objc2_foundation::NSSize::new(scroll.contentSize().width, group_height),
+    );
     doc.setAutoresizingMask(A::ViewWidthSizable);
-    let mut top = group_height - 24.0;
+    let mut top = 18.0;
     for (group, rows) in groups {
         doc.addSubview(&label(
             m,
             group,
-            rect(32.0, top - 24.0, 516.0, 22.0),
+            rect(32.0, top, 516.0, 22.0),
             13.0,
             &muted,
         ));
-        top -= 28.0;
-        let group_h = rows.len() as f64 * 78.0;
+        top += 26.0;
+        let group_h = rows.len() as f64 * ROW;
         let panel = appearance::bordered_surface(
             m,
-            rect(27.0, top - group_h, 532.0, group_h),
+            rect(27.0, top, 532.0, group_h),
             &paper,
             &line,
             11.0,
@@ -156,20 +151,20 @@ pub fn settings(owner: &Controller, host: &NSView) -> Retained<Overlay> {
         panel.setAutoresizingMask(A::ViewWidthSizable);
         doc.addSubview(&panel);
         for (index, &(title, detail, symbol, action, tag)) in rows.iter().enumerate() {
-            let y = group_h - (index + 1) as f64 * 78.0;
+            let y = group_h - (index + 1) as f64 * ROW;
             if index != 0 {
                 panel.addSubview(&appearance::surface(
                     m,
-                    rect(0.0, y + 77.0, 532.0, 1.0),
+                    rect(68.0, y + ROW - 1.0, 448.0, 1.0),
                     &line,
                 ));
             }
             setting_row(owner, &panel, y, title, detail, symbol, action).setTag(tag as isize);
         }
-        top -= group_h + 27.0;
+        top += group_h + 20.0;
     }
     let advanced =
-        appearance::bordered_surface(m, rect(27.0, top - 48.0, 532.0, 48.0), &paper, &line, 10.0);
+        appearance::bordered_surface(m, rect(27.0, top, 532.0, 48.0), &paper, &line, 10.0);
     let maintenance = button(
         owner,
         "资料维护",
@@ -203,12 +198,6 @@ pub fn settings(owner: &Controller, host: &NSView) -> Retained<Overlay> {
             margin_y: 32.0,
         },
     );
-    let clip = scroll.contentView();
-    clip.scrollToPoint(NSPoint::new(
-        0.0,
-        (group_height - clip.bounds().size.height).max(0.0),
-    ));
-    scroll.reflectScrolledClipView(&clip);
     sheet
 }
 
@@ -223,37 +212,37 @@ fn setting_row(
 ) -> Retained<NSButton> {
     let m = owner.mtm();
     let ink = appearance::color(0x40594c, 0xcbdcd2);
-    let muted = appearance::color(0x718268, 0xb0bda7);
-    let icon_bg = appearance::color(0xeef2e6, 0x374337);
+    let muted = appearance::color(0x607363, 0xb0bda7);
+    let icon_bg = appearance::color(0xe6eee4, 0x374337);
     let square =
-        appearance::bordered_surface(m, rect(18.0, y + 21.0, 36.0, 36.0), &icon_bg, &icon_bg, 8.0);
+        appearance::bordered_surface(m, rect(18.0, y + 15.0, 36.0, 36.0), &icon_bg, &icon_bg, 8.0);
     panel.addSubview(&square);
     if let Some(image) =
         NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), None)
     {
         let icon = NSImageView::imageViewWithImage(&image, m);
         icon.setFrame(rect(7.0, 7.0, 22.0, 22.0));
-        icon.setContentTintColor(Some(&muted));
+        icon.setContentTintColor(Some(&appearance::action_ink()));
         square.addSubview(&icon);
     }
-    let heading = label(m, title, rect(68.0, y + 43.0, 415.0, 20.0), 14.0, &ink);
+    let heading = label(m, title, rect(68.0, y + 34.0, 415.0, 20.0), 14.0, &ink);
     heading.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
     panel.addSubview(&heading);
     panel.addSubview(&label(
         m,
         detail,
-        rect(68.0, y + 19.0, 415.0, 20.0),
+        rect(68.0, y + 12.0, 415.0, 20.0),
         12.0,
         &muted,
     ));
     panel.addSubview(&label(
         m,
         "›",
-        rect(500.0, y + 25.0, 18.0, 25.0),
+        rect(500.0, y + 20.0, 18.0, 25.0),
         20.0,
         &muted,
     ));
-    let row = button(owner, "", action, rect(0.0, y, 532.0, 77.0));
+    let row = button(owner, "", action, rect(0.0, y, 532.0, 65.0));
     appearance::toolbar_button(&row);
     row.setAccessibilityLabel(Some(&ns(title)));
     panel.addSubview(&row);
@@ -361,25 +350,49 @@ impl Preference {
     }
 }
 
-pub fn sync_menu(owner: &Controller, status: &str) -> Retained<NSView> {
+pub fn sync_info(store: &crate::store::Store, minutes: u64) -> String {
+    let interval = if minutes == 0 {
+        "手动上传".to_owned()
+    } else {
+        format!("每 {minutes} 分钟自动上传")
+    };
+    let last = crate::local_ui::load::<i64>(store.root(), "upload")
+        .filter(|time| *time > 0 && *time <= crate::store::clock_ms())
+        .map(|time| format!("上次上传  {}", crate::question_view::timestamp(time)))
+        .unwrap_or_else(|| "本机暂无上传记录".to_owned());
+    format!("{interval}  ·  {last}")
+}
+
+pub fn sync_menu(owner: &Controller, status: &str, info: &str, pending: bool) -> Retained<NSView> {
     let m = owner.mtm();
     let content = appearance::surface(
         m,
-        rect(0.0, 0.0, 300.0, 352.0),
+        rect(0.0, 0.0, 342.0, 407.0),
         &appearance::color(0xfffefa, 0x262d28),
     );
     content.setAccessibilityLabel(Some(&ns("同步")));
     let ink = appearance::color(0x40594c, 0xcbdcd2);
-    let muted = appearance::color(0x718268, 0xb0bda7);
-    let heading = label(m, "坚果云同步", rect(17.0, 320.0, 160.0, 22.0), 15.0, &ink);
+    let muted = appearance::color(0x627568, 0xb5c7b6);
+    let heading = label(m, "坚果云同步", rect(17.0, 366.0, 160.0, 22.0), 15.0, &ink);
     heading.setFont(Some(&NSFont::boldSystemFontOfSize(15.0)));
     content.addSubview(&heading);
-    content.addSubview(&label(
+    let status_label = label(m, status, rect(17., 322., 307., 39.), 12., &ink);
+    status_label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    status_label.setMaximumNumberOfLines(2);
+    status_label.setToolTip(Some(&ns(status)));
+    content.addSubview(&status_label);
+    let history = label(m, info, rect(17., 301., 309., 18.), 11., &muted);
+    history.setToolTip(Some(&ns(info)));
+    content.addSubview(&history);
+    if pending {
+        let flag = label(m, "本机有新改动", rect(222., 367., 100., 19.), 12., &muted);
+        flag.setAlignment(NSTextAlignment::Right);
+        content.addSubview(&flag);
+    }
+    content.addSubview(&appearance::surface(
         m,
-        status,
-        rect(17.0, 300.0, 266.0, 18.0),
-        12.0,
-        &muted,
+        rect(16., 186., 310., 1.),
+        &appearance::color(0xe1e6dc, 0x3b493e),
     ));
     for (index, (operation, icon)) in [
         (Operation::Check, "arrow.triangle.2.circlepath"),
@@ -393,25 +406,31 @@ pub fn sync_menu(owner: &Controller, status: &str) -> Retained<NSView> {
             owner,
             operation.title(),
             sel!(openNativeDataSync:),
-            rect(14.0, 263.0 - index as f64 * 34.0, 270.0, 31.0),
+            rect(14.0, 263.0 - index as f64 * 34.0, 312.0, 31.0),
         );
-        appearance::toolbar_button(&cloud);
+        appearance::reader_action(&cloud);
+        cloud.setContentTintColor(Some(&appearance::action_ink()));
         appearance::add_icon(&cloud, icon);
         cloud.setAlignment(NSTextAlignment::Left);
         cloud.setTag(operation as isize);
         content.addSubview(&cloud);
     }
     for (index, (title, detail, icon, tag)) in [
-        ("同步与连接", "查看资料保存状态", "cloud", Preference::Sync),
         (
-            "云端备份",
-            "查看备份与恢复选项",
+            "同步与连接",
+            "账户、自动上传与云端版本",
+            "cloud",
+            Preference::Sync,
+        ),
+        (
+            "本地备份",
+            "导出资料或从备份恢复",
             "externaldrive",
             Preference::Backups,
         ),
         (
             "OSS 备份设置",
-            "查看此版本的连接状态",
+            "管理单独的 OSS 备份",
             "slider.horizontal.3",
             Preference::Oss,
         ),
@@ -423,7 +442,7 @@ pub fn sync_menu(owner: &Controller, status: &str) -> Retained<NSView> {
         content.addSubview(&label(
             m,
             detail,
-            rect(38.0, y + 5.0, 218.0, 17.0),
+            rect(37.0, y + 3.0, 262.0, 17.0),
             11.0,
             &muted,
         ));
@@ -431,12 +450,14 @@ pub fn sync_menu(owner: &Controller, status: &str) -> Retained<NSView> {
             owner,
             title,
             sel!(openWorkspacePreference:),
-            rect(14.0, y + 17.0, 257.0, 33.0),
+            rect(14.0, y + 18.0, 312.0, 32.0),
         );
         appearance::toolbar_button(&row);
+        row.setContentTintColor(Some(&ink));
         appearance::add_icon(&row, icon);
         row.setAlignment(NSTextAlignment::Left);
         row.setTag(tag as isize);
+        content.addSubview(&label(m, "›", rect(308., y + 21., 16., 25.), 18., &muted));
         content.addSubview(&row);
     }
     content.into_super()
@@ -449,10 +470,17 @@ pub fn preference(
     preference: Preference,
 ) -> crate::store::Result<Retained<Overlay>> {
     let m = owner.mtm();
+    let summary = format!(
+        "{}\n下载会创建独立副本，保留当前资料库。",
+        sync_info(
+            store,
+            crate::sync_schedule::Schedule::load(store.root()).minutes
+        )
+    );
     let (name, detail, actions): (&str, &str, &[(&str, Sel, isize)]) = match preference {
         Preference::Sync => (
             "同步与连接",
-            "坚果云可上传当前 Rust 资料库，也可以下载到新的本机文件夹。试用版使用独立云端目录。",
+            &summary,
             &[
                 (
                     Operation::Check.title(),
@@ -479,16 +507,23 @@ pub fn preference(
                     sel!(openNativeDataSync:),
                     Operation::Forget as isize,
                 ),
+                (
+                    Operation::Review.title(),
+                    sel!(openNativeDataSync:),
+                    Operation::Review as isize,
+                ),
+                ("设置自动同步间隔…", sel!(configureAutoSync:), 0),
                 ("打开本地资料库…", sel!(openLocalLibrary:), 0),
                 ("导出完整本地备份…", sel!(exportBackup:), 0),
             ],
         ),
         Preference::Backups => (
             "完整本地备份",
-            "试用版可将笔记、书籍原件和草稿完整备份到本机。恢复时写入一个新的资料目录。",
+            "问间可将笔记、书籍原件和草稿完整备份到本机。恢复时写入一个新的资料目录。",
             &[
                 ("导出完整本地备份…", sel!(exportBackup:), 0),
                 ("从本地备份恢复…", sel!(restoreDatabase:), 0),
+                ("导入旧版问间备份…", sel!(importLegacyBackup:), 0),
             ],
         ),
         Preference::Comparison => (
@@ -510,8 +545,11 @@ pub fn preference(
         ),
         Preference::Updates => (
             "版本与更新",
-            "问间 · 原生 Rust 试用。试用版通过独立安装包交付。",
-            &[],
+            crate::laptop_update::DISPLAY_VERSION,
+            &[
+                ("检查更新", sel!(checkNativeUpdate:), 0),
+                ("查看 GitHub 发布页", sel!(openReleasePage:), 0),
+            ],
         ),
         Preference::Maintenance => (
             "资料维护",
@@ -520,11 +558,21 @@ pub fn preference(
         ),
         Preference::Oss => (
             "OSS 备份设置",
-            "OSS 连接暂未接入 Rust 试用版。",
-            &[("导出完整本地备份…", sel!(exportBackup:), 0)],
+            "将本机资料存成独立的 OSS 备份，书籍和批注可随备份恢复。备份时会核对文件完整性。",
+            &[
+                ("连接阿里云 OSS…", sel!(openNativeOss:), 0),
+                ("创建备份…", sel!(openNativeOss:), 1),
+                ("恢复备份…", sel!(openNativeOss:), 2),
+                ("清除已保存的 OSS 连接…", sel!(openNativeOss:), 3),
+            ],
         ),
     };
-    let h = 169.0 + actions.len() as f64 * 39.0;
+    let grouped = matches!(preference, Preference::Sync);
+    let h = if grouped {
+        454.0
+    } else {
+        169.0 + actions.len() as f64 * 39.0
+    };
     let content = NSView::initWithFrame(m.alloc(), rect(0.0, 0.0, 530.0, h));
     let sheet = Overlay::new(
         m,
@@ -556,13 +604,35 @@ pub fn preference(
     appearance::add_icon(&close, "xmark");
     close.setAccessibilityLabel(Some(&ns("关闭设置详情")));
     content.addSubview(&close);
+    if grouped {
+        for (name, y) in [
+            ("日常使用", 303.),
+            ("云端版本与本机资料", 201.),
+            ("账户管理", 99.),
+        ] {
+            let l = label(m, name, rect(25., y, 260., 20.), 12., &muted);
+            l.setFont(Some(&NSFont::boldSystemFontOfSize(12.)));
+            content.addSubview(&l);
+        }
+    }
     for (index, &(title, action, tag)) in actions.iter().enumerate() {
-        let row = button(
-            owner,
-            title,
-            action,
-            rect(22.0, h - 161.0 - index as f64 * 39.0, 465.0, 32.0),
-        );
+        let frame = if grouped {
+            let (col, y) = [
+                (0, 268.),
+                (1, 268.),
+                (0, 166.),
+                (0, 62.),
+                (1, 62.),
+                (1, 166.),
+                (0, 230.),
+                (0, 128.),
+                (1, 128.),
+            ][index];
+            rect(22. + col as f64 * 245., y, 232., 32.)
+        } else {
+            rect(22., h - 161. - index as f64 * 39., 465., 32.)
+        };
+        let row = button(owner, title, action, frame);
         row.setTag(tag);
         row.setAlignment(NSTextAlignment::Left);
         content.addSubview(&row);

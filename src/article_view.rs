@@ -24,6 +24,14 @@ pub struct Insertion {
     start: usize,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Resume {
+    writing: bool,
+    article: Option<i64>,
+    caret: usize,
+    notes: writing_notes::Resume,
+}
+
 pub struct Articles {
     pub window: Retained<NSWindow>,
     compose: Retained<NSView>,
@@ -32,6 +40,7 @@ pub struct Articles {
     list: Retained<NSScrollView>,
     owner: Weak<Controller>,
     article_ids: Vec<i64>,
+    mode_label: Retained<NSTextField>,
     title: Retained<NSTextField>,
     pub editor: Retained<BoardView>,
     organize: Retained<NSButton>,
@@ -39,6 +48,7 @@ pub struct Articles {
     delete: Retained<NSButton>,
     placeholder: Retained<NSTextField>,
     status: Retained<NSTextField>,
+    resumed: bool,
     active: Option<Article>,
     due: Autosave,
     preview: Option<(Retained<NSPopover>, Target)>,
@@ -81,7 +91,7 @@ impl Articles {
         view.setAutoresizingMask(A::ViewWidthSizable | A::ViewHeightSizable);
         let ink = appearance::color(0x344b42, 0xcbdcd2);
         let paper = appearance::color(0xfffefa, 0x252b25);
-        let muted = appearance::color(0x7c8e79, 0xb7c4b2);
+        let muted = appearance::color(0x5b735f, 0xb7c4b2);
         let line = appearance::color(0xe0e5d9, 0x3a4238);
         let rail = appearance::surface(
             m,
@@ -143,6 +153,7 @@ impl Articles {
             rect(2.0, 1.0, 88.0, 31.0),
         );
         appearance::toolbar_button(&organize);
+        organize.setContentTintColor(Some(&appearance::action_ink()));
         appearance::add_icon(&organize, "list.bullet.indent");
         organize_face.addSubview(&organize);
         let title = NSTextField::initWithFrame(m.alloc(), rect(32.0, 473.0, 837.0, 53.0));
@@ -187,19 +198,19 @@ impl Articles {
         workspace.addSubview(&scroll);
         let placeholder = NSTextField::labelWithString(&ns("从这里开始写作…"), m);
         placeholder.setFrame(rect(6.0, 14.0, 430.0, 29.0));
-        placeholder.setTextColor(Some(&appearance::color(0x879ba6, 0xa5b8c0)));
+        placeholder.setTextColor(Some(&appearance::color(0x63796e, 0xa5b8c0)));
         placeholder.setFont(NSFont::fontWithName_size(&ns("Songti SC"), 17.0).as_deref());
         editor.addSubview(&placeholder);
         let status = NSTextField::labelWithString(&ns("选中文字，建立句子与问题的联系"), m);
         status.setFrame(rect(35.0, 27.0, 625.0, 26.0));
-        status.setTextColor(Some(&appearance::color(0x778d97, 0xa8bbc1)));
+        status.setTextColor(Some(&appearance::color(0x5d746b, 0xa8bbc1)));
         status.setFont(Some(&NSFont::systemFontOfSize(12.0)));
         status.setAutoresizingMask(A::ViewWidthSizable);
         workspace.addSubview(&status);
         let save_face = appearance::bordered_surface(
             m,
             rect(770.0, 24.0, 105.0, 36.0),
-            &appearance::color(0xa6b5bc, 0x405c69),
+            &appearance::color(0x456653, 0x405f4d),
             &line,
             7.0,
         );
@@ -295,6 +306,7 @@ impl Articles {
             list,
             owner: Weak::new(owner),
             article_ids: Vec::new(),
+            mode_label,
             title,
             editor,
             organize,
@@ -302,12 +314,60 @@ impl Articles {
             delete,
             placeholder,
             status,
+            resumed: false,
             active: None,
             due: Autosave::default(),
             preview: None,
         };
         result.update_controls();
         result
+    }
+
+    pub fn remember(&self, store: &Store) {
+        let value = Resume {
+            writing: self.mode.selectedSegment() == 1,
+            article: self.id(),
+            caret: NSTextInputClient::selectedRange(self.editor.as_super()).location,
+            notes: self.notes.snapshot(),
+        };
+        let _ = crate::local_ui::save(store.root(), "writing", &value);
+    }
+
+    pub fn reopen(
+        &mut self,
+        owner: &Controller,
+        store: &mut Store,
+        target: Option<i64>,
+    ) -> Result<()> {
+        let resume = if !self.resumed && self.active.is_none() {
+            crate::local_ui::load::<Resume>(store.root(), "writing")
+        } else {
+            None
+        };
+        let mut article = target;
+        let mut writing = self.mode.selectedSegment() == 1;
+        let mut cursor = None;
+        if let Some(r) = resume {
+            self.notes.restore(r.notes);
+            writing = r.writing;
+            if article.is_none()
+                && let Some(id) = r.article
+                && store.article_headings()?.iter().any(|a| a.id == id)
+            {
+                article = Some(id);
+                cursor = Some(r.caret);
+            }
+        }
+        self.set_view_mode(target.is_some() || writing);
+        self.notes.reopen(owner, store)?;
+        self.show(store, article)?;
+        self.resumed = true;
+        if let Some(offset) = cursor {
+            let range = NSRange::new(offset.min(self.editor.string().length()), 0);
+            self.editor.setSelectedRange(range);
+            self.editor.scrollRangeToVisible(range);
+        }
+        Ok(())
     }
 
     pub fn show(&mut self, store: &Store, target: Option<i64>) -> Result<()> {
@@ -385,42 +445,41 @@ impl Articles {
         };
         let headings = store.article_headings()?;
         self.article_ids = headings.iter().map(|heading| heading.id).collect();
-        let height = self
-            .list
-            .contentView()
-            .bounds()
-            .size
-            .height
-            .max(heading_height(headings.len()));
-        let document = NSView::initWithFrame(owner.mtm().alloc(), rect(0.0, 0.0, 205.0, height));
+        let clip = self.list.contentView();
+        let viewport = clip.bounds();
+        let width = (viewport.size.width - 7.0).max(1.0);
+        let height = viewport.size.height.max(heading_height(headings.len()));
+        let document = crate::reading_shelf_rail::ShelfList::new(
+            owner.mtm(), NSSize::new(width, height),
+        );
         let current = self.id();
+        let mut offset = viewport.origin.y;
         for (index, article) in headings.iter().enumerate() {
-            if article.title.is_empty() && current == Some(article.id) {
-                continue;
+            let y = heading_height(index);
+            let selected = current == Some(article.id);
+            if selected {
+                // Keep the current row in view without recentering the list on each save.
+                offset = offset.clamp((y + 39.0 - viewport.size.height).min(y), y);
+                let face = appearance::bordered_surface(
+                    owner.mtm(), rect(0.0, y, width, 39.0),
+                    &appearance::action_fill(), &appearance::color(0xcbdac9, 0x4b6252), 8.0,
+                );
+                document.addSubview(&face);
             }
-            let y = height - heading_height(index + 1);
-            let item = button(
-                &owner,
-                display_title(&article.title),
-                sel!(chooseArticle:),
-                rect(0.0, y, 205.0, 39.0),
-            );
+            let name = display_title(&article.title);
+            let item = button(&owner, name, sel!(chooseArticle:), rect(7.0, y, width - 14.0, 39.0));
             appearance::toolbar_button(&item);
             item.setAlignment(NSTextAlignment::Left);
             item.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
             item.setTag(article.id as isize);
-            if current == Some(article.id) {
-                item.setContentTintColor(Some(&appearance::color(0x426451, 0xb4d0bc)));
+            item.setToolTip(Some(&ns(name)));
+            if selected {
+                item.setContentTintColor(Some(&appearance::action_ink()));
+                item.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
             }
             document.addSubview(&item);
         }
-        self.list.setDocumentView(Some(&document));
-        let clip = self.list.contentView();
-        clip.scrollToPoint(NSPoint::new(
-            0.0,
-            (height - clip.bounds().size.height).max(0.0),
-        ));
-        self.list.reflectScrolledClipView(&clip);
+        crate::reading_shelf_rail::show_shelf_document(&self.list, &document, height, offset);
         Ok(())
     }
 
@@ -476,6 +535,7 @@ impl Articles {
 
     fn update_controls(&self) {
         let ready = self.active.is_some();
+        self.mode_label.setStringValue(&ns(if ready { "正在写作" } else { "新建文稿" }));
         self.title.setEnabled(ready);
         self.editor.setEditable(ready);
         self.organize.setEnabled(ready);
@@ -713,19 +773,10 @@ impl Articles {
     }
 
     pub fn find(&self, query: &str) {
-        let text = self.editor.string();
-        for word in query.split_whitespace() {
-            let found = text.rangeOfString_options_range(
-                &ns(word),
-                NSStringCompareOptions::CaseInsensitiveSearch,
-                NSRange::new(0, text.length()),
-            );
-            if found.length > 0 {
-                self.window.makeFirstResponder(Some(&self.editor));
-                self.editor.setSelectedRange(found);
-                self.editor.scrollRangeToVisible(found);
-                break;
-            }
+        if let Some(range) = crate::library_search::match_range(&self.editor.string(), query) {
+            self.window.makeFirstResponder(Some(&self.editor));
+            self.editor.setSelectedRange(range);
+            self.editor.scrollRangeToVisible(range);
         }
     }
 
@@ -847,6 +898,25 @@ impl Articles {
             crate::articles::write_export(std::path::Path::new(&path.to_string()), &text)?;
             self.message("文稿已导出");
         }
+        Ok(())
+    }
+
+    pub fn rehearse_long_list(&mut self, store: &Store) -> Result<()> {
+        let mut ids = Vec::new();
+        for index in 1..=30 {
+            let id = store.new_article()?;
+            store.save_article(id, &format!("阅读札记 · 第 {index} 篇"), "从上次的阅读继续写。")?;
+            ids.push(id);
+        }
+        self.select(store, ids[1])?;
+        let top = self.list.contentView().bounds().origin.y;
+        assert!(top > 0.0);
+        self.choose(store, ids[3])?;
+        assert_eq!(self.id(), Some(ids[3]));
+        assert_eq!(self.list.contentView().bounds().origin.y, top);
+        self.rehearsal_title("长标题的文稿在书目中应保持选中，悬停时可以查看完整标题");
+        self.flush(store)?;
+        assert_eq!(self.list.contentView().bounds().origin.y, top);
         Ok(())
     }
 

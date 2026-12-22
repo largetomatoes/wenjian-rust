@@ -1,5 +1,13 @@
 #[path = "articles.rs"]
 mod articles;
+#[path="backlinks.rs"]
+mod backlinks;
+use board as board_format;
+#[cfg(target_os="macos")]
+use ocr as ocr_data;
+#[cfg(target_os="macos")]
+#[path="ocr_correction.rs"]
+mod ocr_correction;
 #[path = "backup.rs"]
 mod backup;
 #[path = "board_format.rs"]
@@ -18,13 +26,18 @@ mod epub;
 mod epub_pages;
 #[path = "first_run_data.rs"]
 mod first_run;
+#[path = "last_reading.rs"]
+mod last_reading;
 #[path = "library_search.rs"]
 mod library_search;
 #[path = "mark_color_data.rs"]
 mod mark_colors;
-#[cfg(windows)]
+#[cfg(any(windows, target_os="ios", target_os="android"))]
 #[path = "native_sync.rs"]
 mod native_sync;
+#[cfg(any(target_os="ios", target_os="android"))]
+#[path = "mobile_cloud.rs"]
+mod mobile_cloud;
 #[path = "ocr_data.rs"]
 mod ocr;
 #[path = "pdf_chapters.rs"]
@@ -54,6 +67,9 @@ mod zotero;
 
 #[path = "../windows/backend.rs"]
 mod backend;
+#[cfg(windows)]
+#[path="laptop_update.rs"]
+mod laptop_update;
 #[cfg(windows)]
 #[path = "../windows/desktop.rs"]
 mod desktop;

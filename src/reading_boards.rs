@@ -52,7 +52,7 @@ pub fn active(db: &Connection, book: &str) -> rusqlite::Result<Option<i64>> {
 
 pub fn read(db: &Connection, id: i64) -> Result<(String, String, Board)> {
     Ok(db.query_row(
-        "SELECT book_id,title,COALESCE(draft,body),draft IS NOT NULL FROM reading_boards WHERE id=?1",
+        "SELECT book_id,title,COALESCE(draft,body),draft IS NOT NULL FROM reading_boards WHERE id=?1 AND plugin_archived_at IS NULL",
         [id],
         |row| Ok((row.get(0)?, row.get(1)?, Board { body: row.get(2)?, is_draft: row.get(3)? })),
     )?)
@@ -125,19 +125,19 @@ impl Store {
         )?)
     }
 
-    pub fn rename_current_reading_board(&self, book: &str, title: &str) -> Result<()> {
+    pub(crate) fn write_board_title(db: &Connection, book: &str, title: &str) -> Result<()> {
         let title = title.trim();
         if title.chars().count() > 180 || title.chars().any(char::is_control) {
             return Err("请输入一行笔记标题（最多 180 字）。".into());
         }
-        if let Some(id) = active(&self.db, book)? {
-            self.db.execute(
+        if let Some(id) = active(db, book)? {
+            db.execute(
                 "UPDATE reading_boards SET title=?2,updated_at=?3 WHERE id=?1 AND title IS NOT ?2",
                 params![id, title, clock_ms()],
             )?;
         } else {
-            self.db.execute(
-                "UPDATE books SET reading_note_title=?2 WHERE id=?1 AND reading_note_title IS NOT ?2",
+            db.execute(
+                "UPDATE books SET reading_note_title=?2 WHERE id=?1 AND plugin_archived_at IS NULL AND reading_note_title IS NOT ?2",
                 params![book,title],
             )?;
         }
@@ -158,7 +158,7 @@ impl Store {
         let tx = self.db.transaction()?;
         if let Some(id) = id {
             if !tx
-                .prepare_cached("SELECT 1 FROM reading_boards WHERE id=?1 AND book_id=?2")?
+                .prepare_cached("SELECT 1 FROM reading_boards WHERE id=?1 AND book_id=?2 AND plugin_archived_at IS NULL AND EXISTS(SELECT 1 FROM books WHERE id=?2 AND plugin_archived_at IS NULL)")?
                 .exists(params![id, book])?
             {
                 return Err("这篇笔记不属于当前书目。".into());
@@ -170,7 +170,7 @@ impl Store {
             )?;
         } else {
             if tx.execute(
-                "UPDATE books SET reading_note_title=?2 WHERE id=?1",
+                "UPDATE books SET reading_note_title=?2 WHERE id=?1 AND plugin_archived_at IS NULL",
                 params![book, title],
             )? != 1
             {
@@ -200,14 +200,14 @@ impl Store {
         if let Some(id) = id {
             if !self
                 .db
-                .prepare_cached("SELECT 1 FROM reading_boards WHERE id=?2 AND book_id=?1")?
+                .prepare_cached("SELECT 1 FROM reading_boards WHERE id=?2 AND book_id=?1 AND plugin_archived_at IS NULL")?
                 .exists(params![book, id])?
             {
                 return Err("这篇笔记不属于当前书目。".into());
             }
             self.db.execute(
                 "INSERT INTO active_reading_boards VALUES (?1,?2)
-                 ON CONFLICT(book_id) DO UPDATE SET board_id=excluded.board_id",
+                 ON CONFLICT(book_id) DO UPDATE SET board_id=excluded.board_id WHERE active_reading_boards.board_id IS NOT excluded.board_id",
                 params![book, id],
             )?;
         } else {

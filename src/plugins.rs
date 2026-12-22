@@ -226,6 +226,206 @@ fn validate(value: serde_json::Value) -> Result<Package> {
     Ok(pkg)
 }
 
+pub(crate) const CATALOG: &str =
+    "https://raw.githubusercontent.com/largetomatoes/wenjian-software/main/plugins/catalog.json";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MarketEntry {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub version: String,
+    min_app_build: u32,
+    platforms: Vec<String>,
+    sha256: String,
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Catalog {
+    schema: u8,
+    api_version: u8,
+    plugins: Vec<MarketEntry>,
+}
+
+pub(crate) enum MarketOutcome {
+    Catalog(Vec<MarketEntry>),
+    Preview(Vec<u8>, MarketEntry),
+}
+
+pub(crate) type MarketJob = std::sync::mpsc::Receiver<std::result::Result<MarketOutcome, String>>;
+
+fn allowed_artifact(url: &str) -> bool {
+    let Some((host, path)) = url
+        .strip_prefix("https://")
+        .and_then(|url| url.split_once('/'))
+    else {
+        return false;
+    };
+    matches!(
+        host,
+        "github.com"
+            | "raw.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "objects.githubusercontent.com"
+    ) && !path.is_empty()
+        && url.len() < 4096
+        && !url.contains(['\\', '#'])
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn compatible_catalog(data: &[u8]) -> Result<Vec<MarketEntry>> {
+    let catalog: Catalog =
+        serde_json::from_slice(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data))?;
+    if catalog.schema != 1 || !matches!(catalog.api_version, 1 | 2) || catalog.plugins.len() > 500 {
+        return Err("插件目录格式不受支持。".into());
+    }
+    let mut ids = std::collections::HashSet::new();
+    for entry in &catalog.plugins {
+        if !clean(&entry.id, 100)
+            || !ids.insert(&entry.id)
+            || !clean(&entry.name, 80)
+            || !clean(&entry.author, 100)
+            || !clean(&entry.version, 60)
+            || !crate::store::is_book_id(&entry.sha256)
+            || !allowed_artifact(&entry.url)
+        {
+            return Err("插件目录中有无效的条目。".into());
+        }
+    }
+    Ok(catalog
+        .plugins
+        .into_iter()
+        .filter(|entry| {
+            entry.platforms.iter().any(|platform| platform == "mac")
+                && (332..=348).contains(&entry.min_app_build)
+        })
+        .collect())
+}
+
+fn market_get(url: &str) -> Result<Vec<u8>> {
+    use std::process::Command;
+    let mut address = url.to_string();
+    for _ in 0..5 {
+        if !allowed_artifact(&address) {
+            return Err("插件下载地址不属于支持的 GitHub 发布源。".into());
+        }
+        let result = Command::new("/usr/bin/curl")
+            .args([
+                "-q",
+                "--silent",
+                "--show-error",
+                "--proto",
+                "=https",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "15",
+                "--max-filesize",
+                &PACKAGE_BYTES.to_string(),
+                "--write-out",
+                "\n%{http_code}\n%{redirect_url}",
+                "--url",
+                &address,
+            ])
+            .output()?;
+        if !result.status.success() {
+            return Err("暂时无法访问插件市场，请稍后再试。".into());
+        }
+        let mut chunks = result.stdout.rsplitn(3, |byte| *byte == b'\n');
+        let next = chunks.next().ok_or("插件市场未返回下载位置。")?;
+        let code = chunks.next().ok_or("插件市场未返回状态。")?;
+        let body = chunks.next().ok_or("插件市场未返回内容。")?;
+        match code {
+            b"200" if body.len() as u64 <= PACKAGE_BYTES => return Ok(body.to_vec()),
+            b"301" | b"302" | b"303" | b"307" | b"308" => {
+                address = std::str::from_utf8(next)?.into()
+            }
+            _ => return Err("插件市场暂不可用。".into()),
+        }
+    }
+    Err("插件市场下载地址重定向次数过多。".into())
+}
+
+pub(crate) fn browse_market(entry: Option<MarketEntry>) -> Result<MarketJob> {
+    use sha2::{Digest, Sha256};
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("wenjian-plugin-market".into())
+        .spawn(move || {
+            let result = match entry {
+                Some(entry) => market_get(&entry.url).and_then(|bytes| {
+                    if format!("{:x}", Sha256::digest(&bytes)) != entry.sha256 {
+                        return Err("插件文件与市场登记的 SHA256 不一致。".into());
+                    }
+                    Ok(MarketOutcome::Preview(bytes, entry))
+                }),
+                None => market_get(CATALOG)
+                    .and_then(|bytes| compatible_catalog(&bytes).map(MarketOutcome::Catalog)),
+            };
+            let _ = sender.send(result.map_err(|error| error.to_string()));
+        })?;
+    Ok(receiver)
+}
+
+pub(crate) fn install_market(
+    m: MainThreadMarker,
+    root: &Path,
+    bytes: &[u8],
+    entry: &MarketEntry,
+) -> Result<bool> {
+    let package = validate(serde_json::from_slice(
+        bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes),
+    )?)?;
+    if package.manifest.id != entry.id
+        || package.manifest.version != entry.version
+        || package.manifest.author != entry.author
+        || package.manifest.name != entry.name
+    {
+        return Err("插件作者、名称或版本与市场登记不一致。".into());
+    }
+    install_package(m, root, read_state(root)?, package)
+}
+
+fn install_package(
+    m: MainThreadMarker,
+    root: &Path,
+    mut state: State,
+    mut package: Package,
+) -> Result<bool> {
+    let url = launch_url(&package.manifest)?;
+    let host = url.host().map(|host| host.to_string()).unwrap_or_default();
+    let permissions = package.manifest.permissions.join("、");
+    let detail = format!(
+        "{} · {}
+{}
+
+打开网址的主机为 {host}。权限为 {permissions}。",
+        package.manifest.author, package.manifest.version, package.manifest.description
+    );
+    if !ask(
+        m,
+        &format!("安装「{}」？", package.manifest.name),
+        &detail,
+        "安装",
+    ) {
+        return Ok(false);
+    }
+    package.enabled = state
+        .packages
+        .iter()
+        .find(|old| old.manifest.id == package.manifest.id)
+        .is_none_or(|old| old.enabled);
+    state
+        .packages
+        .retain(|old| old.manifest.id != package.manifest.id);
+    state.packages.push(package);
+    save_state(root, &state)?;
+    Ok(true)
+}
+
 fn file(m: MainThreadMarker, legacy: bool) -> Option<PathBuf> {
     let panel = NSOpenPanel::openPanel(m);
     panel.setCanChooseDirectories(false);
@@ -323,25 +523,11 @@ pub(crate) fn manage(
             let Some(path) = file(m, false) else {
                 return Ok(false);
             };
-            let mut pkg = validate(serde_json::from_slice(&bounded(&path, PACKAGE_BYTES)?)?)?;
-            let url = launch_url(&pkg.manifest)?;
-            let host = url.host().map(|host| host.to_string()).unwrap_or_default();
-            let permissions = pkg.manifest.permissions.join("、");
-            let detail = format!(
-                "{} · {}\n{}\n\n打开网址的主机为 {host}。权限为 {permissions}。",
-                pkg.manifest.author, pkg.manifest.version, pkg.manifest.description
-            );
-            if ask(
-                m,
-                &format!("安装「{}」？", pkg.manifest.name),
-                &detail,
-                "安装",
-            ) {
-                pkg.enabled = true;
-                state.packages.retain(|p| p.manifest.id != pkg.manifest.id);
-                state.packages.push(pkg);
-                save_state(root, &state)?;
-            }
+            let bytes = bounded(&path, PACKAGE_BYTES)?;
+            let pkg = validate(serde_json::from_slice(
+                bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
+            )?)?;
+            install_package(m, root, state, pkg)?;
         }
         IMPORT => {
             let Some(path) = file(m, true) else {
@@ -557,5 +743,23 @@ mod tests {
         package["manifest"]["launch"]["url"] = json!("https://example.invalid/");
         package["view"] = json!({"js":"console.log('test')"});
         assert!(validate(package).is_err());
+    }
+    #[test]
+    fn market_catalog_only_accepts_checked_github_assets() {
+        let mut catalog = serde_json::json!({
+            "schema": 1, "apiVersion": 2, "plugins": [{
+                "id": "test.tool", "name": "工具", "author": "测试作者", "version": "1.0.0",
+                "minAppBuild": 348, "platforms": ["mac"],
+                "sha256": "a".repeat(64),
+                "url": "https://github.com/example/example/releases/download/v1/tool.json"
+            }]
+        });
+        let read =
+            |value: &serde_json::Value| compatible_catalog(&serde_json::to_vec(value).unwrap());
+        assert_eq!(read(&catalog).unwrap().len(), 1);
+        catalog["plugins"][0]["platforms"] = serde_json::json!(["windows"]);
+        assert!(read(&catalog).unwrap().is_empty());
+        catalog["plugins"][0]["url"] = "https://github.com.example.invalid/tool.json".into();
+        assert!(read(&catalog).is_err());
     }
 }

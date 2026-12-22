@@ -23,13 +23,13 @@ pub(crate) fn note_paper() -> Retained<NSColor> {
     appearance::color(0xfafaf6, 0x272b25)
 }
 pub(crate) fn stage() -> Retained<NSColor> {
-    appearance::color(0xdfe5e6, 0x303832)
+    appearance::color(0xe6e9e6, 0x303832)
 }
 pub(crate) fn ink() -> Retained<NSColor> {
     appearance::color(0x334e59, 0xd7e0d5)
 }
 pub(crate) fn muted() -> Retained<NSColor> {
-    appearance::color(0x74868e, 0xadb8a9)
+    appearance::color(0x607578, 0xadb8a9)
 }
 pub(crate) fn rule() -> Retained<NSColor> {
     appearance::color(0xdce2da, 0x424a3f)
@@ -60,7 +60,7 @@ impl ReadingSplit {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum PdfLayout {
     Single,
     Continuous,
@@ -164,11 +164,13 @@ pub(crate) enum Role {
     Zoom,
     PdfChapter,
     EpubChapter,
+    Appearance,
     Ocr,
 }
 pub(crate) struct Layout {
     controls: RefCell<Vec<(Role, Retained<NSView>)>>,
     comparing: Cell<bool>,
+    epub: Cell<bool>,
     density: Cell<Option<(bool, bool, bool, bool, bool)>>,
 }
 
@@ -190,7 +192,7 @@ impl Header {
     pub(crate) fn new(m: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         unsafe {
             msg_send![super(m.alloc::<Self>().set_ivars(Layout{
-            controls:RefCell::new(Vec::new()),comparing:Cell::new(false),density:Cell::new(None),
+            controls:RefCell::new(Vec::new()),comparing:Cell::new(false),epub:Cell::new(false),density:Cell::new(None),
         })),initWithFrame:frame]
         }
     }
@@ -208,16 +210,26 @@ impl Header {
         self.ivars().density.set(None);
         self.arrange();
     }
+    pub(crate) fn set_epub(&self, on: bool) {
+        if self.ivars().epub.replace(on) != on {
+            self.arrange();
+        }
+    }
     fn arrange(&self) {
         let width = self.bounds().size.width;
-        let compact = width < 580.0;
+        let compact = width < 655.0;
         let narrow = width < 418.0;
         let tight = width < 350.0;
-        let label_color = width >= 535.0;
-        let label_board = width >= 454.0;
-        let label_exit = width >= 443.0;
+        let label_color = width >= 760.0;
+        let label_board = width >= 500.0;
+        let label_exit = width >= 535.0;
         let label_process = width >= 720.0;
         let small = width < 505.0;
+        let epub = self.ivars().epub.get();
+        let epub_field = if narrow { 62.0 } else { 78.0 };
+        let epub_left = if narrow { 34.0 } else { 45.0 };
+        let epub_kind = epub_left + epub_field + 5.0;
+        let epub_next = epub_kind + 34.0;
         let first = 61.0;
         let nav = 12.0;
         let nav_height = 28.0;
@@ -236,7 +248,7 @@ impl Header {
         } else if compact {
             [
                 30.0,
-                if label_board { 67.0 } else { 36.0 },
+                if label_board { 86.0 } else { 36.0 },
                 32.0,
                 32.0,
                 26.0,
@@ -269,8 +281,8 @@ impl Header {
         } else {
             292.0
         };
-        let zoom_width = if narrow {
-            74.0
+        let zoom_width: f64 = if narrow {
+            if width >= 350.0 { 112.0 } else { 48.0 }
         } else if small {
             116.0
         } else {
@@ -373,6 +385,7 @@ impl Header {
                 ),
                 Role::Title => rect(title_x, first - 4.0, (dock - title_x - 10.0).max(1.0), 28.0),
                 Role::Previous => rect(8.0, nav, if small { 22.0 } else { 32.0 }, nav_height),
+                Role::Next if epub => rect(epub_next, nav, 27.0, nav_height),
                 Role::Next => rect(
                     if narrow {
                         78.0
@@ -385,13 +398,15 @@ impl Header {
                     if small { 22.0 } else { 32.0 },
                     nav_height,
                 ),
-                Role::Page | Role::EpubPage => rect(
+                Role::EpubPage => rect(epub_left, centered(24.0), epub_field, 24.0),
+                Role::EpubKind => rect(epub_kind, centered(20.0), 33.0, 20.0),
+                Role::Page => rect(
                     if small { 30.0 } else { 49.0 },
                     centered(21.0),
                     if narrow { 24.0 } else { 32.0 },
                     21.0,
                 ),
-                Role::PageTotal | Role::EpubKind => rect(
+                Role::PageTotal => rect(
                     if narrow {
                         54.0
                     } else if small {
@@ -427,15 +442,18 @@ impl Header {
                     } else {
                         32.0
                     };
-                    let middle = zoom_width - 2.0 * side - 4.0;
+                    let mini = zoom_width < 70.0;
+                    let middle = (zoom_width - 2.0 * side - 4.0).max(4.0);
                     for child in view.subviews() {
                         if child.downcast_ref::<NSBox>().is_some() {
+                            child.setHidden(mini);
                             child.setFrame(rect(side + 2.0, 0.0, middle, 27.0));
                             continue;
                         }
                         if let Some(menu) = child.downcast_ref::<NSPopUpButton>() {
+                            menu.setHidden(mini);
                             menu.setFrame(rect(side + 3.0, 0.0, middle - 2.0, 27.0));
-                            for (index, title) in (if narrow {
+                            for (index, title) in (if small {
                                 ["适宽", "整页"]
                             } else {
                                 ["适合宽度", "适合页面"]
@@ -467,14 +485,23 @@ impl Header {
                 }
                 Role::PdfChapter => {
                     let x = zoom_x + zoom_width + 3.0;
-                    rect(x, centered(26.0), (ocr_x - x - 2.0).clamp(0.0, 124.0), 26.0)
+                    let w = (ocr_x - x - 2.0).clamp(0.0, 124.0);
+                    if w < 54.0 {
+                        rect(-180.0, nav, 110.0, 26.0)
+                    } else {
+                        rect(x, centered(26.0), w, 26.0)
+                    }
+                }
+                Role::Appearance => {
+                    view.setHidden(!epub);
+                    rect((width - 54.0).max(0.0), centered(28.0), 44.0, 28.0)
                 }
                 Role::EpubChapter => {
-                    let x = if narrow { 106.0 } else { 161.0 };
+                    let x = epub_next + 33.0;
                     rect(
                         x,
                         centered(26.0),
-                        (width - x - 18.0).clamp(0.0, 360.0),
+                        (width - x - 60.0).clamp(0.0, 360.0),
                         26.0,
                     )
                 }

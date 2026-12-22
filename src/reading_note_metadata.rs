@@ -108,7 +108,7 @@ impl Store {
     fn ensure_note(&self, book: &str, note: Option<i64>) -> Result<()> {
         let found = if let Some(id) = note {
             self.db
-                .prepare_cached("SELECT 1 FROM reading_boards WHERE book_id=?1 AND id=?2")?
+                .prepare_cached("SELECT 1 FROM reading_boards WHERE book_id=?1 AND id=?2 AND plugin_archived_at IS NULL")?
                 .exists(params![book, id])?
         } else {
             self.db

@@ -28,6 +28,7 @@ const UI: &[(&str, &str, &[u8])] = &[
         "text/javascript; charset=utf-8",
         include_bytes!("ui/app.js"),
     ),
+    ("navigation.js","text/javascript; charset=utf-8",include_bytes!("ui/navigation.js")),
     (
         "reading.js",
         "text/javascript; charset=utf-8",
@@ -58,7 +59,11 @@ impl Service {
             .truncate(false)
             .open(root.join(".window-lock"))?;
         profile.try_lock().map_err(|_| "问间已经打开这份资料库。")?;
-        let store = Arc::new(Mutex::new(Store::open(&root)?));
+        #[cfg(not(any(target_os="ios",target_os="android")))]
+        let initial=root.clone();
+        #[cfg(any(target_os="ios",target_os="android"))]
+        let initial=crate::mobile_cloud::selected(&root)?;
+        let store = Arc::new(Mutex::new(Store::open(&initial)?));
         let server = Arc::new(Server::http("127.0.0.1:0").map_err(|e| e.to_string())?);
         let host = server
             .server_addr()
@@ -71,6 +76,8 @@ impl Service {
         let router = Arc::new(Router {
             root: root.clone(),
             resources,
+            #[cfg(any(target_os="ios",target_os="android"))]
+            cloud: Default::default(),
             host,
             origin,
             prefix,
@@ -100,6 +107,8 @@ impl Service {
 struct Router {
     root: PathBuf,
     resources: PathBuf,
+    #[cfg(any(target_os="ios",target_os="android"))]
+    cloud: Arc<crate::mobile_cloud::Connection>,
     host: String,
     origin: String,
     prefix: String,
@@ -143,6 +152,14 @@ impl Router {
         }
         let args = path.split('/').collect::<Vec<_>>();
         match args.as_slice() {
+            ["api","pages",id] => {
+                let (root,file)={
+                    let store=self.store.lock().map_err(|_|"本机资料库暂不可用。")?;
+                    (store.root().to_owned(),backend::location_path(&store,id,BookFormat::Epub)?)
+                };
+                let pages=crate::epub_pages::cached_index(&root,&file,&std::sync::atomic::AtomicBool::new(false))?;
+                Ok(json_reply(200,serde_json::to_value(pages)?))
+            }
             ["file", id] => {
                 let file = self
                     .store
@@ -227,14 +244,20 @@ impl Router {
             _ => {
                 let store = self.store.lock().map_err(|_| "本机资料库暂不可用。")?;
                 let json = match args.as_slice() {
+                    ["api","backlinks",id] => json!(crate::backlinks::find(&store,id.parse()?,||Ok(()))?),
                     ["api", "catalog"] => backend::catalog(&store)?,
-                    ["api", "settings"] => json!({
+                    ["api", "settings"] => {
+                        #[cfg(not(any(target_os="ios",target_os="android")))]
+                        let profile="";
+                        #[cfg(any(target_os="ios",target_os="android"))]
+                        let profile=crate::mobile_cloud::key(&self.root,store.root());
+                        json!({"profile":profile,
                         "letter":crate::first_run::read_letter(&store)?,
                         "nativeOcr": cfg!(windows),
                         "mobile": cfg!(any(target_os = "ios", target_os = "android")),
                         "colors":[crate::mark_colors::preference(&store.db,false)?,crate::mark_colors::preference(&store.db,true)?],
                         "palette":crate::mark_colors::SWATCHES,
-                    }),
+                    })},
                     ["api", "letter"] => json!(include_str!("../src/author_letter_text.txt")),
                     ["api", "book", id] => backend::open_book(&store, id)?,
                     ["api", "marks", id, page] => backend::annotations(&store, id, page.parse()?)?,
@@ -291,6 +314,14 @@ impl Router {
     }
 
     fn post(&self, path: &str, request: &mut Request) -> Result<Reply> {
+        #[cfg(any(target_os="ios",target_os="android"))]
+        if path=="api/cloud" {
+            let expected=header(request,"X-Wenjian-Profile").unwrap_or_default().to_owned();
+            let mut data=Vec::new();
+            request.as_reader().take(16385).read_to_end(&mut data)?;
+            if data.len()>16384 {return Err("同步请求过长。".into());}
+            return Ok(json_reply(200,self.cloud.handle(&self.root,&self.store,&data,&expected)?));
+        }
         #[cfg(windows)]
         if let ["api", "zotero", "import", item, attachment] =
             path.split('/').collect::<Vec<_>>().as_slice()
@@ -387,6 +418,10 @@ impl Router {
             }
             drop(dest);
             let store = self.store.lock().map_err(|_| "本机资料库暂不可用。")?;
+        #[cfg(any(target_os="ios",target_os="android"))]
+        if header(request,"X-Wenjian-Profile")!=Some(crate::mobile_cloud::key(&self.root,store.root()).as_str()){
+            return Err("已切换资料库，旧界面不能继续写入。".into());
+        }
             return Ok(json_reply(
                 200,
                 json!(backend::import(&store, &file, folder)?),
@@ -405,6 +440,10 @@ impl Router {
         }
         let update = serde_json::from_slice(&data)?;
         let mut store = self.store.lock().map_err(|_| "本机资料库暂不可用。")?;
+        #[cfg(any(target_os="ios",target_os="android"))]
+        if header(request,"X-Wenjian-Profile")!=Some(crate::mobile_cloud::key(&self.root,store.root()).as_str()){
+            return Err("已切换资料库，旧界面不能继续写入。".into());
+        }
         Ok(json_reply(200, backend::change(&mut store, update)?))
     }
 

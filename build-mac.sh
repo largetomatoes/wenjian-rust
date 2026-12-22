@@ -23,11 +23,13 @@ if [[ ! -f "$ocr_bundle/version" || "$(<"$ocr_bundle/version")" != "$ocr_version
 fi
 cargo build --locked --release --bin wenjian-local "$@"
 
-mkdir -p 交付
-staging="$(mktemp -d "$PWD/交付/.build-XXXXXX")"
+destination="${WENJIAN_MAC_OUTPUT_DIR:-$PWD/交付}"
+mkdir -p -- "$destination"
+destination="$(cd -- "$destination" && pwd)"
+staging="$(mktemp -d "$destination/.build-XXXXXX")"
 cleanup() { rm -rf -- "$staging"; }
 trap cleanup EXIT
-name="问间·原生 Rust 试用"
+name="问间·Rust"
 bundle="$staging/$name.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 install -m 755 "$build_output/wenjian-local" "$bundle/Contents/MacOS/WenjianLocal"
@@ -43,22 +45,27 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
     <key>CFBundleIdentifier</key><string>com.wenjian.local-rust.native-preview</string>
-    <key>CFBundleName</key><string>问间原生 Rust 试用</string>
-    <key>CFBundleDisplayName</key><string>问间·原生 Rust 试用</string>
+    <key>CFBundleName</key><string>问间·Rust</string>
+    <key>CFBundleDisplayName</key><string>问间·Rust</string>
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>CFBundleExecutable</key><string>WenjianLocal</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleVersion</key><string>44</string>
+    <key>CFBundleShortVersionString</key><string>0.2.0</string>
+    <key>CFBundleVersion</key><string>57</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
+if [[ "${WENJIAN_MAC_CANDIDATE:-0}" == 1 ]]; then
+  plutil -replace CFBundleIdentifier -string com.wenjian.local-rust.mac-candidate "$bundle/Contents/Info.plist"
+  plutil -replace CFBundleDisplayName -string '问间·Mac 验收版' "$bundle/Contents/Info.plist"
+  name="问间·Mac 验收版"
+fi
 codesign --force --sign - "$bundle/Contents/Frameworks/libwenjian-ocr.dylib"
 codesign --force --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
 
-output="$PWD/交付/$name.app"
+output="$destination/$name.app"
 if [[ -e "$output" ]]; then
   mv -- "$output" "$staging/previous.app"
 fi
@@ -68,7 +75,9 @@ if ! mv -- "$bundle" "$output"; then
   fi
   exit 1
 fi
-archive="$PWD/交付/Wenjian-Rust-0.1-macOS-$(uname -m).zip"
+archive_arch="$(uname -m)"
+if [[ "$archive_arch" == x86_64 ]]; then archive_arch=x64; fi
+archive="$destination/${WENJIAN_MAC_ARCHIVE_NAME:-Wenjian-Rust-0.2-macOS-$archive_arch.zip}"
 # Keep the ZIP entry name readable in extractors that assume legacy filename encoding.
 ditto "$output" "$staging/Wenjian.app"
 codesign --verify --deep --strict "$staging/Wenjian.app"

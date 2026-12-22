@@ -143,16 +143,21 @@ define_class!(
                 { continue; }
                 let active = drawing.selected.get() == Some(*id);
                 let (face, stroke, radius) = match style {
-                    CardStyle::Question if !active => (&drawing.regular_face, &drawing.tree, 10.0),
-                    CardStyle::Root | CardStyle::Question => (&drawing.root_face, &drawing.tree, 10.0),
+                    CardStyle::Question => (&drawing.regular_face, &drawing.tree, 10.0),
+                    CardStyle::Root => (&drawing.root_face, &drawing.tree, 10.0),
                     CardStyle::Answer => (&drawing.answer_face, &drawing.tree, 10.0),
                     CardStyle::Cross => (&drawing.cross_face, &drawing.crossed, 10.0),
                     CardStyle::Badge => (&drawing.cross_face, &drawing.crossed, 15.0),
                 };
                 let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(*frame, radius, radius);
+                if active {
+                    stroke.colorWithAlphaComponent(0.16).setStroke();
+                    path.setLineWidth(6.0);
+                    path.stroke();
+                }
                 face.setFill();
                 path.fill();
-                stroke.colorWithAlphaComponent(if active { 1.0 } else { 0.56 }).setStroke();
+                stroke.colorWithAlphaComponent(if active { 1.0 } else { 0.48 }).setStroke();
                 path.setLineWidth(if active { 1.6 } else { 1.0 });
                 path.stroke();
             }
@@ -177,6 +182,7 @@ pub struct Questions {
     graph_default: NSPoint,
     fit_target: NSRect,
     page_cameras: HashMap<i64, (NSPoint, f64)>,
+    page_branches: HashMap<i64, HashSet<i64>>,
     canvas: Retained<Canvas>,
     page_strip: Retained<NSScrollView>,
     page_buttons: Vec<Retained<NSButton>>,
@@ -388,16 +394,16 @@ impl Questions {
             branches: RefCell::default(),
             bands: RefCell::default(),
             junctions: RefCell::default(),
-            band_background: appearance::color(0xf2ebf4, 0x32283b),
+            band_background: appearance::color(0xf1eef3, 0x32283b),
             cards: RefCell::default(),
             selected: Cell::default(),
             focused: Cell::default(),
             drag: Cell::default(),
-            tree: appearance::color(0x8ba6b6, 0x91acb9),
+            tree: appearance::color(0x839e9f, 0x91acb9),
             crossed: appearance::color(0x9873b3, 0xcaa5e6),
             regular_face: appearance::color(0xfffefa, 0x292f2b),
             answer_face: appearance::color(0xf1f5ef, 0x2c3b33),
-            root_face: appearance::color(0xe8eff2, 0x2d3b3f),
+            root_face: appearance::color(0xe0ebe5, 0x2a3e35),
             cross_face: appearance::color(0xf3edf7, 0x3b3045),
         };
         let canvas: Retained<Canvas> = unsafe {
@@ -539,7 +545,7 @@ impl Questions {
             "返回上层",
             "arrow.left",
             sel!(openParentQuestion:),
-            rect(151.0, 609.0, 525.0, 28.0),
+            rect(156.0, 622.0, 525.0, 28.0),
             None,
         );
         parent_button.setAlignment(NSTextAlignment::Left);
@@ -553,7 +559,7 @@ impl Questions {
         editor_caption.setFrame(rect(160.0, 581.0, 650.0, 18.0));
         editor_caption.setAutoresizingMask(A::ViewWidthSizable | A::ViewMinYMargin);
         editor_caption.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-        editor_caption.setTextColor(Some(&appearance::color(0x728793, 0xa0b7c3)));
+        editor_caption.setTextColor(Some(&appearance::color(0x587769, 0xb4cdbd)));
         right.addSubview(&editor_caption);
         let title = NSTextField::initWithFrame(m.alloc(), rect(158.0, 528.0, 764.0, 46.0));
         title.setFont(Some(
@@ -589,19 +595,20 @@ impl Questions {
             "修订当前记录",
             "pencil",
             sel!(beginQuestionRevision:),
-            rect(165.0, 361.0, 125.0, 31.0),
+            rect(812.0, 324.0, 108.0, 31.0),
             None,
         );
-        revise.setAlignment(NSTextAlignment::Left);
+        revise.setAlignment(NSTextAlignment::Center);
+        revise.setAutoresizingMask(A::ViewMinXMargin);
         let text_label = NSTextField::labelWithString(&ns("当前记录"), m);
-        text_label.setFont(Some(&NSFont::systemFontOfSize(13.0)));
-        text_label.setTextColor(Some(&appearance::color(0x8a806c, 0xbdb099)));
-        text_label.setFrame(rect(160.0, 329.0, 158.0, 20.0));
+        text_label.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
+        text_label.setTextColor(Some(&appearance::color(0x506d5d, 0xb8ceb8)));
+        text_label.setFrame(rect(160.0, 329.0, 105.0, 20.0));
         content.addSubview(&text_label);
         let source_menu = popup(
             owner,
             sel!(openCrossSource:),
-            rect(443.0, 363.0, 402.0, 25.0),
+            rect(273.0, 327.0, 508.0, 25.0),
         );
         appearance::quiet_menu(&source_menu);
         source_menu.setAutoresizingMask(A::ViewWidthSizable);
@@ -619,6 +626,7 @@ impl Questions {
         body.setRichText(false);
         body.setAllowsUndo(true);
         body.setFont(Some(&NSFont::systemFontOfSize(16.0)));
+        question_detail_flow::style_prose(&body);
         body.setBackgroundColor(&paper);
         body.setTextColor(Some(&ink));
         body.setTextContainerInset(NSSize::new(0.0, 4.0));
@@ -774,6 +782,7 @@ impl Questions {
             graph_default: NSPoint::ZERO,
             fit_target: NSRect::ZERO,
             page_cameras: HashMap::new(),
+            page_branches: HashMap::new(),
             canvas,
             page_strip,
             page_buttons: Vec::new(),
@@ -831,7 +840,11 @@ impl Questions {
     }
 
     pub fn show(&mut self, owner: &Controller, store: &Store) -> Result<()> {
+        let first = self.page_root.is_none();
         self.reload(owner, store)?;
+        if first && let Some(id) = self.page_root {
+            self.restore_camera(id);
+        }
         if self.active.is_none()
             && let Some(root) = self.page_root
         {
@@ -867,6 +880,35 @@ impl Questions {
         Ok(())
     }
 
+    pub(crate) fn remember_view(&self, store: &Store) {
+        let Some(id) = self.page_root else { return };
+        let point = self.graph.contentView().bounds().origin;
+        // A centred view should re-centre on a different window size.
+        let camera = (!self.using_default_camera(point)).then_some((point.x,point.y,self.graph.magnification()));
+        let _ = crate::local_ui::save(store.root(), &format!("graph-{id}"), &(&self.expanded,camera));
+    }
+
+    fn read_view(&mut self, store: &Store, id: i64) {
+        type Saved = (HashSet<i64>, Option<(f64,f64,f64)>);
+        if let Some((branches,camera)) = crate::local_ui::load::<Saved>(store.root(),&format!("graph-{id}")) {
+            self.expanded = branches;
+            if let Some((x,y,z)) = camera
+                && x.abs()<1e8 && y.abs()<1e8 && (0.02..=2.5).contains(&z) {
+                self.page_cameras.insert(id,(NSPoint::new(x,y),z));
+            }
+        }
+    }
+
+    fn restore_camera(&self, root: i64) {
+        if let Some(&(origin, scale)) = self.page_cameras.get(&root) {
+            self.graph.setMagnification(scale);
+            let clip = self.graph.contentView();
+            clip.scrollToPoint(clip.constrainBoundsRect(NSRect::new(origin, clip.bounds().size)).origin);
+            self.graph.reflectScrolledClipView(&clip);
+            self.zoom_label.setStringValue(&ns(&format!("{:.0}%", scale * 100.0)));
+        }
+    }
+
     pub fn switch_page(&mut self, owner: &Controller, store: &Store, root: i64) -> Result<()> {
         if self.page_root == Some(root) {
             return Ok(());
@@ -877,7 +919,10 @@ impl Questions {
         self.flush(store)?;
         store.set_active_question_page(root)?;
         self.hide_editor();
+        self.remember_view(store);
         if let Some(old) = self.page_root {
+            self.page_branches
+                .insert(old, std::mem::take(&mut self.expanded));
             self.page_cameras.insert(
                 old,
                 (
@@ -888,19 +933,16 @@ impl Questions {
         }
         self.page_root = Some(root);
         self.active = None;
-        self.expanded.clear();
+        if let Some(saved) = self.page_branches.remove(&root) {
+            self.expanded = saved;
+        } else {
+            self.read_view(store, root);
+        }
         self.graph.setMagnification(1.0);
         self.pan_initialized = false;
         self.reload(owner, store)?;
         self.select(store, root)?;
-        if let Some(&(origin, scale)) = self.page_cameras.get(&root) {
-            self.graph.setMagnification(scale);
-            let clip = self.graph.contentView();
-            clip.scrollToPoint(origin);
-            self.graph.reflectScrolledClipView(&clip);
-            self.zoom_label
-                .setStringValue(&ns(&format!("{:.0}%", scale * 100.0)));
-        }
+        self.restore_camera(root);
         Ok(())
     }
 
@@ -1253,6 +1295,13 @@ impl Questions {
             .setStringValue(&ns(&format!("{:.0}%", self.graph.magnification() * 100.0)));
     }
 
+    fn using_default_camera(&self, origin: NSPoint) -> bool {
+        !self.pan_initialized
+            || ((self.graph.magnification() - 1.0).abs() < 0.001
+                && (origin.x - self.graph_default.x).abs() < 2.
+                && (origin.y - self.graph_default.y).abs() < 2.)
+    }
+
     pub fn toggle_cards(&mut self, owner: &Controller, store: &Store) -> Result<()> {
         let open = self.card_drawer.view.isHidden();
         let drawer_width = crate::card_drawer::Drawer::WIDTH;
@@ -1263,8 +1312,27 @@ impl Questions {
         let mut controls = self.zoom_controls.frame();
         controls.origin.x += adjustment;
         self.zoom_controls.setFrame(controls);
+        let clip = self.graph.contentView();
+        let center = clip.bounds();
+        let auto = self.using_default_camera(center.origin);
+        let mut size = self.graph.frame().size;
+        size.width += adjustment;
+        self.graph.setFrameSize(size);
         self.card_drawer.view.setHidden(!open);
-        self.reload(owner, store)
+        if auto {
+            self.pan_initialized = false;
+        }
+        self.reload(owner, store)?;
+        if auto {
+            return Ok(());
+        }
+        let next = clip.bounds();
+        clip.scrollToPoint(NSPoint::new(
+            center.origin.x + (center.size.width - next.size.width) * 0.5,
+            center.origin.y + (center.size.height - next.size.height) * 0.5,
+        ));
+        self.graph.reflectScrolledClipView(&clip);
+        Ok(())
     }
 
     pub fn toggle_card_capture(&self) {
@@ -1674,10 +1742,12 @@ impl Questions {
         };
         let body_height = measured.clamp(minimum, 850.0);
         let extra = body_height - 52.0;
-        let height = 222.0 + extra;
+        // Keep provenance above the actions, including while editing a long draft.
+        let source_space = if self.provenance.isHidden() { 0.0 } else { 26.0 };
+        let height = 177.0 + extra + source_space;
         self.record_panel.setFrame(rect(0.0, below, width, height));
         self.record_panel
-            .setBoundsOrigin(NSPoint::new(0.0, 197.0 - extra));
+            .setBoundsOrigin(NSPoint::new(0.0, 197.0 - extra - source_space));
         let set_y =
             |view: &NSView, y| view.setFrameOrigin(NSPoint::new(view.frame().origin.x, y - extra));
         self.body_scroll.setFrame(rect(
@@ -1687,9 +1757,15 @@ impl Questions {
             body_height,
         ));
         set_y(&self.provenance, 247.0);
-        set_y(&self.branch_actions, 222.0);
-        set_y(&self.edit_sources, 215.0);
-        set_y(&self.question_more, 224.0);
+        set_y(&self.branch_actions, 222.0 - source_space);
+        set_y(&self.edit_sources, 224.0 - source_space);
+        set_y(&self.question_more, 224.0 - source_space);
+        debug_assert!(
+            self.provenance.isHidden()
+                || self.branch_actions.isHidden()
+                || self.provenance.frame().origin.y >= self.branch_actions.frame().origin.y
+                    + self.branch_actions.frame().size.height
+        );
         height
     }
 
@@ -1950,6 +2026,21 @@ impl Questions {
         Ok(())
     }
 
+    pub fn focus_section(
+        &mut self,
+        store: &Store,
+        part: crate::library_search::Section,
+    ) -> Result<()> {
+        match part {
+            crate::library_search::Section::Thought(id) => self.reply_to_thought(store, id),
+            crate::library_search::Section::Excerpt(id) => {
+                self.reading_expanded = true;
+                self.update_links(store)?;
+                self.open_excerpt(store, id)
+            }
+        }
+    }
+
     pub fn reply_to_thought(&mut self, store: &Store, thought_id: i64) -> Result<()> {
         let Some((id, _)) = self.active.as_ref() else {
             return Ok(());
@@ -1980,6 +2071,11 @@ impl Questions {
 
     fn set_revision_mode(&self, editing: bool) {
         self.title.setEditable(editing);
+        if editing {
+            self.title.setToolTip(None);
+        } else {
+            self.title.setToolTip(Some(&self.title.stringValue()));
+        }
         self.title.setSelectable(true);
         self.body.setEditable(editing);
         self.body.setSelectable(true);
@@ -2026,6 +2122,10 @@ impl Questions {
                     .find(|item| item.parent.is_none())
                     .map(|item| item.id)
             });
+            if let Some(id) = self.page_root {
+                self.expanded.clear();
+                self.read_view(store,id);
+            }
         }
         self.show_pages(owner, &items);
         self.update_card_count(store)?;
@@ -2080,9 +2180,15 @@ impl Questions {
             })
             .collect();
         let viewport = self.graph.bounds().size;
-        let padding = NSPoint::new(viewport.width * 0.75, viewport.height * 0.75);
+        let full_width = viewport.width
+            + if self.card_drawer.view.isHidden() {
+                0.
+            } else {
+                crate::card_drawer::Drawer::WIDTH
+            };
+        let padding = NSPoint::new(full_width * 0.75, viewport.height * 0.75);
         if let Some(frame) = self.page_root.and_then(|root| layout.frames.get(&root)) {
-            let x = (viewport.width / 2.0 - frame.size.width / 2.0 - frame.origin.x).max(0.0);
+            let x = (full_width / 2.0 - frame.size.width / 2.0 - frame.origin.x).max(0.0);
             let y = (viewport.height * 0.614 - frame.size.height / 2.0 - frame.origin.y).max(0.0);
             layout.translate(x + padding.x, y + padding.y);
         }
@@ -2094,18 +2200,20 @@ impl Questions {
             size.width.max(viewport.width + padding.x) + padding.x,
             size.height.max(viewport.height + padding.y) + padding.y,
         ));
-        let origin = if self.pan_initialized {
-            NSPoint::new(
-                previous.x + padding.x - self.graph_default.x,
-                previous.y + padding.y - self.graph_default.y,
-            )
+        let bounds = self.fit_target;
+        let auto = NSPoint::new(
+            bounds.origin.x + ((bounds.size.width - viewport.width) / 2.0).min(0.0),
+            bounds.origin.y + (bounds.size.height - viewport.height) / 2.0,
+        );
+        let origin = if self.using_default_camera(previous) {
+            auto
         } else {
-            padding
+            previous
         };
         clip.scrollToPoint(origin);
         self.graph.reflectScrolledClipView(&clip);
-        self.graph_default = padding;
-        self.pan_initialized = true;
+        self.graph_default = auto;
+        self.pan_initialized = self.fit_target.size.width > 0.;
         for card in self
             .cards
             .drain()
@@ -2119,6 +2227,14 @@ impl Questions {
             label.removeFromSuperview();
         }
         let crossed = appearance::color(0x754d92, 0xd7b9f1);
+        // Share fonts and dynamic colours across the whole canvas.
+        let root_font = NSFont::fontWithName_size(&ns("Songti SC Bold"), 18.0)
+            .unwrap_or_else(|| NSFont::boldSystemFontOfSize(17.0));
+        let node_font = NSFont::systemFontOfSize(16.0);
+        let index_font = NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium });
+        let node_ink = appearance::color(0x30474c, 0xd5e1e5);
+        let branch_ink = appearance::color(0x526c77, 0xa2b9c5);
+        let root_ink = appearance::color(0x365949, 0xbddac6);
         let mut faces = Vec::with_capacity(layout.frames.len() + layout.badges.len());
         for node in &nodes {
             let id = node.question.id;
@@ -2147,31 +2263,31 @@ impl Questions {
                 .then_some("核心问题")
                 .unwrap_or(&node.number);
             let tag = NSTextField::labelWithString(&ns(kicker), owner.mtm());
-            tag.setFrame(rect(
-                frame.origin.x + 15.0,
-                frame.origin.y + 8.0,
-                frame.size.width - 30.0,
-                18.0,
-            ));
-            tag.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-            tag.setTextColor(Some(&appearance::color(0x6e8b9c, 0xa2b9c5)));
+            let accent = match style {
+                CardStyle::Root | CardStyle::Answer => &root_ink,
+                CardStyle::Cross => &crossed,
+                _ => &branch_ink,
+            };
+            tag.setFont(Some(&index_font));
+            tag.setTextColor(Some(accent));
+            tag.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
             let title =
                 NSTextField::wrappingLabelWithString(&ns(&node.question.title), owner.mtm());
-            title.setFrame(rect(
-                frame.origin.x + 15.0,
-                frame.origin.y + 29.0,
-                frame.size.width - 30.0,
-                49.0,
-            ));
-            let title_font = if node.depth == 0 && node.cross.is_none() {
-                NSFont::boldSystemFontOfSize(16.0)
-            } else {
-                NSFont::systemFontOfSize(16.0)
-            };
-            title.setFont(Some(&title_font));
-            title.setTextColor(Some(&appearance::color(0x3e5059, 0xd5e1e5)));
+            let root = matches!(style, CardStyle::Root);
+            title.setFont(Some(if root { &root_font } else { &node_font }));
+            title.setTextColor(Some(if root { &root_ink } else { &node_ink }));
             title.setMaximumNumberOfLines(2);
-            title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            if let Some(cell) = title.cell() {
+                cell.setTruncatesLastVisibleLine(true);
+            }
+            let width = frame.size.width - 32.0;
+            let multiline = title.intrinsicContentSize().width > width
+                || node.question.title.contains('\n');
+            let top = frame.origin.y + if multiline { 6.0 } else { 16.0 };
+            let left = frame.origin.x + 16.0;
+            let reserved = if node.cross == Some(id) { 52.0 } else { 0.0 };
+            tag.setFrame(rect(left, top, width - reserved, 18.0));
+            title.setFrame(rect(left, top + 21.0, width, if multiline { 54.0 } else { 30.0 }));
             self.canvas.addSubview(&tag);
             self.canvas.addSubview(&title);
             self.node_labels.extend([tag, title]);
@@ -2185,7 +2301,7 @@ impl Questions {
                     sel!(toggleCrossBranch:),
                     rect(
                         frame.origin.x + frame.size.width - 65.0,
-                        frame.origin.y + 6.0,
+                        top - 3.0,
                         55.0,
                         24.0,
                     ),
@@ -2413,6 +2529,7 @@ impl Questions {
             }));
             self.provenance.setHidden(false);
         }
+        self.provenance.setToolTip(Some(&self.provenance.stringValue()));
         self.followups.load_draft(store.question_thought_draft(id)?);
         self.reading_expanded = false;
         self.history_expanded = false;
@@ -2508,7 +2625,7 @@ impl Questions {
         self.create_cross(owner, store, &title, &sources)?;
         self.present_editor();
         self.begin_revision();
-        Ok(())
+        self.update_links(store)
     }
 
     pub fn create_cross(
@@ -2842,19 +2959,10 @@ impl Questions {
     }
 
     pub fn show_match(&self, query: &str) {
-        let text = self.body.string();
-        for word in query.split_whitespace() {
-            let found = text.rangeOfString_options_range(
-                &ns(word),
-                NSStringCompareOptions::CaseInsensitiveSearch,
-                NSRange::new(0, text.length()),
-            );
-            if found.length > 0 {
-                self.window.makeFirstResponder(Some(&self.body));
-                self.body.setSelectedRange(found);
-                self.body.scrollRangeToVisible(found);
-                break;
-            }
+        if let Some(range) = crate::library_search::match_range(&self.body.string(), query) {
+            self.window.makeFirstResponder(Some(&self.body));
+            self.body.setSelectedRange(range);
+            self.body.scrollRangeToVisible(range);
         }
     }
 

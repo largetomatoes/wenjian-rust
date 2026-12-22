@@ -272,6 +272,15 @@ pub(crate) fn show(owner: &Controller, host: &NSView, items: &[Tile]) -> Retaine
     import.setTag(IMPORT);
     import.setAutoresizingMask(A::ViewMinXMargin);
     header.addSubview(&import);
+    let market = button(
+        owner,
+        "插件市场",
+        sel!(openPluginMarket:),
+        rect(557.0, 18.0, 82.0, 29.0),
+    );
+    appearance::toolbar_button(&market);
+    market.setAutoresizingMask(A::ViewMinXMargin);
+    header.addSubview(&market);
     let close = button(
         owner,
         "",

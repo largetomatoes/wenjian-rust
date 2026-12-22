@@ -1,3 +1,6 @@
 /target/
 /交付/
 /.android-signing/
+/工程交接/
+.DS_Store
+__pycache__/

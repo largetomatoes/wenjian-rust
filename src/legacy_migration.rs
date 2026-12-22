@@ -1,4 +1,5 @@
 mod anchors;
+mod archive;
 
 use crate::store::{BookFormat, Result, Store};
 use objc2::MainThreadMarker;
@@ -80,6 +81,30 @@ pub fn migrate(m: MainThreadMarker, source: &Path, output: &Path) -> Result<()> 
     }
     let counts = result?;
     println!("{}", serde_json::to_string_pretty(&counts)?);
+    Ok(())
+}
+
+pub fn migrate_backup(m: MainThreadMarker, source: &Path, output: &Path) -> Result<()> {
+    let parent = output.parent().ok_or("新资料库需要父目录。")?.canonicalize()?;
+    let name = output.file_name().ok_or("请选择一个新的资料库名称。")?;
+    let output = parent.join(name);
+    if output.symlink_metadata().is_ok() {
+        return Err("请选择一个尚未存在的资料库目录。".into());
+    }
+    let stage = parent.join(format!(".wenjian-legacy-{}", uuid::Uuid::new_v4().simple()));
+    crate::portable_fs::private_dir(&stage, false)?;
+    let outcome = (|| -> Result<Counts> {
+        let input = archive::unpack(source, &stage)?;
+        let result = stage.join("converted");
+        crate::portable_fs::private_dir(&result, false)?;
+        let counts = run(m, &stage, &result, &input)?;
+        crate::backup::db_book_files(&result.join(crate::store::DATABASE))?;
+        crate::portable_fs::publish_new(&result, &output)?;
+        Ok(counts)
+    })();
+    // The stage has a per-operation random name under the selected parent.
+    let _ = fs::remove_dir_all(&stage);
+    println!("{}", serde_json::to_string(&outcome?)?);
     Ok(())
 }
 

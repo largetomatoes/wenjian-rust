@@ -51,16 +51,32 @@ fn query(service: &str, extra: Option<(&CFString, &CFType)>) -> Query {
 
 fn status(code: i32) -> Result<()> {
     if code != 0 {
-        return Err(format!("无法访问 macOS 钥匙串（{code}）。").into());
+        return Err(format!("无法访问系统钥匙串（{code}）。").into());
     }
     Ok(())
 }
 
+#[cfg(target_os = "ios")]
+fn service() -> &'static str { "com.wenjian.rust.mobile.nutstore" }
+
+#[cfg(not(target_os = "ios"))]
+fn service() -> &'static str {
+    if crate::is_mac_candidate() {
+        "com.wenjian.local-rust.mac-candidate.nutstore"
+    } else {
+        SERVICE
+    }
+}
+
 pub(super) fn load() -> Result<Option<Credentials>> {
-    load_from(SERVICE)
+    load_from(service())
 }
 
 fn load_from(service: &str) -> Result<Option<Credentials>> {
+    load_value(service)
+}
+
+pub(crate) fn load_value<T: serde::de::DeserializeOwned>(service: &str) -> Result<Option<T>> {
     let lookup = query(
         service,
         Some(unsafe { (kSecReturnData, CFBoolean::new(true).as_ref()) }),
@@ -78,15 +94,19 @@ fn load_from(service: &str) -> Result<Option<Credentials>> {
         .map_err(|_| "钥匙串连接格式无效。")?;
     serde_json::from_slice(&data.to_vec())
         .map(Some)
-        .map_err(|_| "钥匙串中的坚果云连接无法读取。".into())
+        .map_err(|_| "钥匙串中的云存储连接无法读取。".into())
 }
 
 pub(super) fn save(credentials: &Credentials) -> Result<()> {
-    save_to(SERVICE, credentials)
+    save_to(service(), credentials)
 }
 
 fn save_to(service: &str, credentials: &Credentials) -> Result<()> {
-    let data = CFData::from_bytes(&serde_json::to_vec(credentials)?);
+    save_value(service, credentials)
+}
+
+pub(crate) fn save_value(service: &str, value: &impl Serialize) -> Result<()> {
+    let data = CFData::from_bytes(&serde_json::to_vec(value)?);
     let attribute = unsafe { kSecValueData };
     let change: Query = CFDictionary::from_slices(&[attribute], &[data.as_ref()]);
     let lookup = query(service, None);
@@ -101,10 +121,10 @@ fn save_to(service: &str, credentials: &Credentials) -> Result<()> {
 }
 
 pub(super) fn forget() -> Result<()> {
-    forget_from(SERVICE)
+    forget_from(service())
 }
 
-fn forget_from(service: &str) -> Result<()> {
+pub(crate) fn forget_from(service: &str) -> Result<()> {
     let lookup = query(service, None);
     let code = unsafe { SecItemDelete(lookup.as_opaque()) };
     if code == NOT_FOUND {

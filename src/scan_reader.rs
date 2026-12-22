@@ -71,6 +71,29 @@ pub struct ScanReader {
 }
 
 impl ScanReader {
+    pub fn selected_line(&self) -> Option<(usize, usize, usize)> {
+        let s = self.selection.as_ref()?;
+        let (lo, hi) = (s.start.min(s.end), s.start.max(s.end));
+        (lo.line == hi.line).then_some((lo.line, lo.glyph, hi.glyph))
+    }
+
+    pub fn replace_page(&mut self, book: &str, number: usize, text: OcrPage) {
+        self.clear_selection();
+        if self.reading(book, number) {
+            self.job = None;
+        }
+        if let Some(visible) = self
+            .visible
+            .as_mut()
+            .filter(|p| p.key.number == number && p.key.book == book)
+        {
+            visible.result = Some(Rc::new(text));
+            visible.use_cached_text = true;
+            visible.should_read = false;
+            visible.retry_engine = None;
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }
@@ -105,6 +128,19 @@ impl ScanReader {
             book: book.to_owned(),
             number,
         };
+        if (force || self.visible.as_ref().is_none_or(|page| page.key != key))
+            && let Some(saved) = store.corrected_page(book, number)?
+        {
+            self.clear_selection();
+            self.visible = Some(VisiblePage {
+                key,
+                result: Some(Rc::new(saved)),
+                use_cached_text: true,
+                should_read: false,
+                retry_engine: None,
+            });
+            return Ok(force.then_some("保留了手动校正的文字。撤销本页校正后可以重新识别。"));
+        }
         if self.visible.as_ref().is_none_or(|page| page.key != key) {
             let Some(document) = (unsafe { view.document() }) else {
                 return Ok(None);
@@ -123,7 +159,7 @@ impl ScanReader {
             let native_text = unsafe {
                 document
                     .pageAtIndex(number)
-                    .is_some_and(|page| page.numberOfCharacters() >= 10)
+                    .is_some_and(|page| crate::search::has_native_text(page.string().as_deref()))
             };
             let result = if native_text && !force {
                 None
@@ -372,9 +408,9 @@ impl ScanReader {
                 if visible.is_some_and(|visible| !visible.use_cached_text)
                     || (visible.is_none()
                         && unsafe {
-                            document
-                                .pageAtIndex(page)
-                                .is_some_and(|page| page.numberOfCharacters() >= 10)
+                            document.pageAtIndex(page).is_some_and(|page| {
+                                crate::search::has_native_text(page.string().as_deref())
+                            })
                         })
                 {
                     return None;

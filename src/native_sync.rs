@@ -1,9 +1,12 @@
 #[cfg(windows)]
 #[path = "native_sync/credentials_windows.rs"]
 mod credentials;
-#[cfg(not(windows))]
-#[path = "native_sync/credentials.rs"]
+#[cfg(target_os = "android")]
+#[path = "native_sync/credentials_android.rs"]
 mod credentials;
+#[cfg(any(target_os="macos",target_os="ios"))]
+#[path = "native_sync/credentials.rs"]
+pub(crate) mod credentials;
 #[path = "native_sync/dav.rs"]
 mod dav;
 #[cfg(test)]
@@ -34,6 +37,8 @@ pub enum Action {
     Check,
     Push,
     Pull(PathBuf),
+    Review,
+    PullVersion(PathBuf, String),
 }
 
 #[derive(Clone, Copy)]
@@ -44,6 +49,8 @@ pub(crate) enum Operation {
     Download,
     Connect,
     Forget,
+    #[cfg(target_os = "macos")]
+    Review,
 }
 
 impl Operation {
@@ -54,6 +61,8 @@ impl Operation {
             Self::Download,
             Self::Connect,
             Self::Forget,
+            #[cfg(target_os = "macos")]
+            Self::Review,
         ]
         .into_iter()
         .find(|operation| *operation as isize == tag)
@@ -66,13 +75,34 @@ impl Operation {
             Self::Download => "下载资料副本",
             Self::Connect => "更换坚果云连接…",
             Self::Forget => "清除已保存的连接…",
+            #[cfg(target_os = "macos")]
+            Self::Review => "查看云端版本…",
         }
     }
 }
 
 pub struct Report {
+    pub uploaded: bool,
     pub message: String,
     pub downloaded: Option<PathBuf>,
+    pub versions: Option<Vec<CloudVersion>>,
+}
+
+pub struct CloudVersion {
+    pub id: String,
+    pub books: usize,
+    pub matches_local_base: bool,
+}
+
+impl Report {
+    fn new(message: String, downloaded: Option<PathBuf>) -> Self {
+        Self {
+            uploaded: false,
+            message,
+            downloaded,
+            versions: None,
+        }
+    }
 }
 
 pub type Job = Receiver<std::result::Result<Report, String>>;
@@ -108,6 +138,7 @@ pub fn prompt(m: objc2::MainThreadMarker, operation: Operation) -> Result<Option
         Operation::Check | Operation::Connect => "检查连接只读取账号和云端目录状态。",
         Operation::Upload => "将当前试用资料库的笔记、批注、草稿和书籍上传到独立的坚果云目录。",
         Operation::Download => "将云端资料下载到新的本机文件夹，供你单独打开。",
+        Operation::Review => "查看当前可用的云端分支，可以选择一份下载到新文件夹。",
         Operation::Forget => unreachable!(),
     };
     let credentials_hint = connection.as_ref().map_or_else(
@@ -163,6 +194,7 @@ pub fn prompt(m: objc2::MainThreadMarker, operation: Operation) -> Result<Option
             };
             Action::Pull(PathBuf::from(path.to_string()))
         }
+        Operation::Review => Action::Review,
         Operation::Forget => unreachable!(),
     };
     Ok(Some(Request {
@@ -276,20 +308,53 @@ pub fn start(root: PathBuf, request: Request) -> Result<Job> {
     Ok(receiver)
 }
 
+#[cfg(target_os = "macos")]
+pub fn start_saved(root: PathBuf, action: Action) -> Result<Job> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("wenjian-nutstore-saved".into())
+        .spawn(move || {
+            let task = || -> Result<Report> {
+                let connection = credentials::load()?.ok_or("请先连接坚果云账号。")?;
+                let client = Dav::new(connection.account, connection.password)?;
+                if matches!(action, Action::Push) {
+                    let temp = Scratch::create()?;
+                    return push(&client, &root, &temp.0, &temp.0.join("response"), true);
+                }
+                run(&client, &root, action, None)
+            };
+            let _ = sender.send(task().map_err(|error| error.to_string()));
+        })?;
+    Ok(receiver)
+}
 
-#[cfg(windows)]
+#[cfg(any(not(target_os="macos"),test))]
 pub fn connect_saved(root: PathBuf, action: Action) -> Result<Job> {
     let connection = credentials::load()?.ok_or("请先连接坚果云账号。")?;
-    start(root, Request { connection, remember: false, action })
+    start(
+        root,
+        Request {
+            connection,
+            remember: false,
+            action,
+        },
+    )
 }
 
-#[cfg(windows)]
+#[cfg(any(not(target_os="macos"),test))]
 pub fn connect_new(root: PathBuf, account: String, password: String) -> Result<Job> {
     let connection = credentials::Credentials { account, password };
-    start(root, Request { connection, remember: true, action: Action::Check })
+    start(
+        root,
+        Request {
+            connection,
+            remember: true,
+            action: Action::Check,
+        },
+    )
 }
 
-#[cfg(windows)]
+#[cfg(any(not(target_os="macos"),test))]
 pub fn forget_saved() -> Result<()> {
     credentials::forget()
 }
@@ -300,93 +365,124 @@ fn run(
     action: Action,
     pending_connection: Option<&credentials::Credentials>,
 ) -> Result<Report> {
+    // Mobile processes cannot assume a writable /tmp (notably Android).
+    #[cfg(any(target_os="ios",target_os="android"))]
+    let temp = {
+        let path=root.join(format!(".sync-{}",uuid::Uuid::new_v4().simple()));
+        crate::portable_fs::private_dir(&path,false)?;
+        Scratch(path)
+    };
+    #[cfg(not(any(target_os="ios",target_os="android")))]
     let temp = Scratch::create()?;
     let response = temp.0.join("response");
     if matches!(action, Action::Check) || pending_connection.is_some() {
         client.verify_account(&response)?;
     }
-    let keychain_error =
-        pending_connection.and_then(|connection| credentials::save(connection).err());
+
     let mut report = match action {
         Action::Check => {
-            let snapshot = head(client, &response)
-                .and_then(|revision| {
-                    revision
-                        .map(|item| load(client, &item, &response))
-                        .transpose()
+            let message=(||->Result<String>{
+                let versions=heads(client.list_revisions(&response)?)?;
+                Ok(match versions.as_slice(){
+                    []=>"连接成功。云端尚未有问间 Rust 资料。".to_owned(),
+                    [one]=>format!("连接成功。云端快照包含资料库及 {} 本书。",load(client,one,&response)?.snapshot.books.len()),
+                    many=>format!("连接成功。发现 {} 个并行版本，请从「查看云端版本」中选择并下载独立副本。",many.len()),
                 })
-                .map_err(|error| {
-                    format!("坚果云账号已通过验证，问间云端目录检查失败。\n{error}")
-                })?;
-            let message = if let Some(manifest) = snapshot {
-                format!(
-                    "连接成功。云端快照包含资料库及 {} 本书。",
-                    manifest.snapshot.books.len()
-                )
-            } else {
-                "连接成功。云端尚未有问间 Rust 资料。".into()
-            };
-            Report {
-                message,
-                downloaded: None,
-            }
+            })().map_err(|error|format!("坚果云账号已通过验证，问间云端目录检查失败。\n{error}"))?;
+            Report::new(message, None)
         }
-        Action::Push => push(client, root, &temp.0, &response, head(client, &response)?)?,
+        Action::Push => push(client, root, &temp.0, &response, false)?,
         Action::Pull(destination) => {
             let revision = head(client, &response)?.ok_or("云端尚未有问间 Rust 资料可下载。")?;
-            let manifest = load(client, &revision, &response)?;
-            let current_root = root.canonicalize()?;
-            let parent = destination
-                .parent()
-                .ok_or("请选择新资料库的保存位置。")?
-                .canonicalize()?;
-            if parent.starts_with(&current_root) || destination.symlink_metadata().is_ok() {
-                return Err("请选择当前资料库之外的一个新文件夹。".into());
+            pull(client, root, &temp.0, &response, &revision, destination)?
+        }
+        Action::Review => {
+            let heads = heads(client.list_revisions(&response)?)?;
+            if heads.len() > 16 {
+                return Err("云端分支过多，已暂停同步。".into());
             }
-            let archive = temp.0.join("archive");
-            let library = archive.join("library");
-            fs::create_dir_all(&library)?;
-            download_object(client, &manifest.snapshot.database, &archive.join(DATABASE))?;
-            let db_books = backup::db_book_files(&archive.join(DATABASE))?;
-            let declared_books = manifest
-                .snapshot
-                .books
-                .iter()
-                .map(|book| (book.file.hash.as_str(), book.format.as_str()))
-                .collect::<BTreeSet<_>>();
-            let expected_books = db_books
-                .iter()
-                .map(|(hash, format)| (hash.as_str(), format.extension()))
-                .collect::<BTreeSet<_>>();
-            if declared_books != expected_books {
-                return Err("云端书籍清单与资料库内容不一致。".into());
-            }
-            for book in &manifest.snapshot.books {
-                download_object(client, &book.file, &book.path(&library))?;
-            }
-            fs::write(
-                archive.join(backup::CHECKSUM),
-                format!("{}\n", manifest.snapshot.database.hash),
-            )?;
-            let count = backup::restore_new(&archive, &destination)?;
-            let receipt = remember(&destination, &client.account, &revision.id);
-            let message = if receipt.is_ok() {
-                format!("已下载资料库和 {count} 本书。")
-            } else {
-                format!("已下载资料库和 {count} 本书。此目录的同步位置记录未能保存。")
-            };
-            Report {
-                message,
-                downloaded: Some(destination),
-            }
+            let base = last_synced(root, &client.account)?;
+            let versions = heads
+                .into_iter()
+                .map(|revision| {
+                    let manifest = load(client, &revision, &response)?;
+                    Ok(CloudVersion {
+                        matches_local_base: base.as_ref() == Some(&revision.id),
+                        id: revision.id,
+                        books: manifest.snapshot.books.len(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut report = Report::new("云端版本".into(), None);
+            report.versions = Some(versions);
+            report
+        }
+        Action::PullVersion(destination, id) => {
+            let revision = heads(client.list_revisions(&response)?)?
+                .into_iter()
+                .find(|revision| revision.id == id)
+                .ok_or("所选云端版本发生变化，请重新打开云端版本列表。")?;
+            pull(client, root, &temp.0, &response, &revision, destination)?
         }
     };
-    if let Some(error) = keychain_error {
+    if let Some(error) = pending_connection.and_then(|connection| credentials::save(connection).err()) {
         report
             .message
             .push_str(&format!("\n{error} 此次连接未能保存。"));
     }
     Ok(report)
+}
+
+fn pull(
+    client: &Dav,
+    root: &Path,
+    temp: &Path,
+    response: &Path,
+    revision: &Revision,
+    destination: PathBuf,
+) -> Result<Report> {
+    let manifest = load(client, revision, response)?;
+    let current_root = root.canonicalize()?;
+    let parent = destination
+        .parent()
+        .ok_or("请选择新资料库的保存位置。")?
+        .canonicalize()?;
+    if parent.starts_with(&current_root) || destination.symlink_metadata().is_ok() {
+        return Err("请选择当前资料库之外的一个新文件夹。".into());
+    }
+    let archive = temp.join("archive");
+    let library = archive.join("library");
+    fs::create_dir_all(&library)?;
+    download_object(client, &manifest.snapshot.database, &archive.join(DATABASE))?;
+    let db_books = backup::db_book_files(&archive.join(DATABASE))?;
+    let declared_books = manifest
+        .snapshot
+        .books
+        .iter()
+        .map(|book| (book.file.hash.as_str(), book.format.as_str()))
+        .collect::<BTreeSet<_>>();
+    let expected_books = db_books
+        .iter()
+        .map(|(hash, format)| (hash.as_str(), format.extension()))
+        .collect::<BTreeSet<_>>();
+    if declared_books != expected_books {
+        return Err("云端书籍清单与资料库内容不一致。".into());
+    }
+    for book in &manifest.snapshot.books {
+        download_object(client, &book.file, &book.path(&library))?;
+    }
+    fs::write(
+        archive.join(backup::CHECKSUM),
+        format!("{}\n", manifest.snapshot.database.hash),
+    )?;
+    let count = backup::restore_new(&archive, &destination)?;
+    let receipt = remember(&destination, &client.account, &revision.id);
+    let message = if receipt.is_ok() {
+        format!("已下载资料库和 {count} 本书。")
+    } else {
+        format!("已下载资料库和 {count} 本书。此目录的同步位置记录未能保存。")
+    };
+    Ok(Report::new(message, Some(destination)))
 }
 
 fn heads(names: Vec<String>) -> Result<Vec<Revision>> {
@@ -437,7 +533,7 @@ fn head(client: &Dav, response: &Path) -> Result<Option<Revision>> {
     let heads = heads(client.list_revisions(response)?)?;
     if heads.len() > 1 {
         return Err(
-            "发现多个并行的云端版本，各版本均已保留。请保留本机资料，等待处理冲突后再同步。".into(),
+            "发现多个并行的云端版本，各版本均已保留。可以从「查看云端版本」下载副本。".into(),
         );
     }
     Ok(heads.into_iter().next())
@@ -482,18 +578,35 @@ fn download_object(client: &Dav, object: &Object, target: &Path) -> Result<()> {
     Ok(())
 }
 
+// Only an automatic upload may skip a request. The local fingerprint is a
+// disposable hint, never evidence of the current state of the remote library.
+#[cfg(target_os = "macos")]
+fn fingerprint_key(account: &str) -> String {
+    format!("sent-{:x}", Sha256::digest(account.as_bytes()))
+}
+
+fn record_sent(root: &Path, account: &str, revision: &str, digest: &str) -> Result<()> {
+    remember(root, account, revision)?;
+    #[cfg(target_os = "macos")]
+    let _ = crate::local_ui::save(root, &fingerprint_key(account), &(revision, digest));
+    #[cfg(not(target_os = "macos"))]
+    let _ = digest;
+    Ok(())
+}
+
 fn push(
     client: &Dav,
     root: &Path,
     temp: &Path,
     response: &Path,
-    current: Option<Revision>,
+    automatic: bool,
 ) -> Result<Report> {
-    let parent = current.as_ref().map(|revision| revision.id.clone());
-    let previous = current
-        .as_ref()
-        .map(|revision| load(client, revision, response))
-        .transpose()?;
+    let receipt = last_synced(root, &client.account)?;
+    let mut current = if automatic {
+        None
+    } else {
+        head(client, response)?
+    };
     let local = temp.join(DATABASE);
     backup::sqlite_snapshot(&root.join(DATABASE), &local)?;
     let mut books = Vec::new();
@@ -519,17 +632,30 @@ fn push(
         },
         books,
     };
+    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&snapshot)?));
+    if automatic {
+        #[cfg(target_os = "macos")]
+        if let Some((base, sent)) =
+            crate::local_ui::load::<(String, String)>(root, &fingerprint_key(&client.account))
+        {
+            if receipt.as_ref() == Some(&base) && digest == sent {
+                return Ok(Report::new("本机无新增改动，未访问云端。".into(), None));
+            }
+        }
+        current = head(client, response)?;
+    }
+    let parent = current.as_ref().map(|revision| revision.id.clone());
+    let previous = current
+        .as_ref()
+        .map(|revision| load(client, revision, response))
+        .transpose()?;
     if previous
         .as_ref()
         .is_some_and(|old| old.snapshot == snapshot)
     {
-        remember(root, &client.account, parent.as_deref().unwrap())?;
-        return Ok(Report {
-            message: "本机与云端已一致。".into(),
-            downloaded: None,
-        });
+        record_sent(root, &client.account, parent.as_deref().unwrap(), &digest)?;
+        return Ok(Report::new("本机与云端已一致。".into(), None));
     }
-    let receipt = last_synced(root, &client.account)?;
     if receipt != parent {
         return Err(
             "云端已有其他版本。本机与云端资料均已保留，可以先将云端资料下载到新的本机目录核对。"
@@ -539,11 +665,14 @@ fn push(
     if current.is_none() {
         client.mkdirs(response)?;
     }
+    let known: BTreeSet<_> = previous
+        .iter()
+        .flat_map(|old| old.snapshot.books.iter())
+        .map(|b| (&b.file.hash, &b.format, b.file.bytes))
+        .collect();
+    let mut uploaded_books = 0;
     for book in &snapshot.books {
-        if previous
-            .as_ref()
-            .is_some_and(|old| old.snapshot.books.contains(book))
-        {
+        if known.contains(&(&book.file.hash, &book.format, book.file.bytes)) {
             continue;
         }
         let key = format!("objects/{}", book.file.hash);
@@ -553,6 +682,7 @@ fn push(
                 return Err("本机书籍没有通过完整性校验。".into());
             }
             client.upload(&key, &source, response)?;
+            uploaded_books += 1;
         }
     }
     let key = format!("objects/{}", snapshot.database.hash);
@@ -582,14 +712,16 @@ fn push(
         return Err("云端暂未确认新版本，请稍后重新检查。本机资料已保留。".into());
     }
     load(client, &revision, response)?;
-    remember(root, &client.account, &revision.id)?;
-    Ok(Report {
-        message: format!(
-            "已上传资料库与 {} 本书的清单。",
+    record_sent(root, &client.account, &revision.id, &digest)?;
+    let mut report = Report::new(
+        format!(
+            "已上传资料库，共 {} 本书，本次上传 {uploaded_books} 个书籍文件。",
             manifest.snapshot.books.len()
         ),
-        downloaded: None,
-    })
+        None,
+    );
+    report.uploaded = true;
+    Ok(report)
 }
 
 fn receipt_path(root: &Path, account: &str) -> PathBuf {
