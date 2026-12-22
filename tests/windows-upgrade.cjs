@@ -10,15 +10,18 @@ async function until(get,reason){
 const root=path.join(process.env.RUNNER_TEMP,'WenjianTest');
 const exe=path.join(root,"问间.exe");
 const invisibleTime=1300;
-async function launch(file,port){
+async function install(file){
  console.log("Installing",path.basename(file));
  const setup=spawn(file,["/S", "/D="+root],{windowsVerbatimArguments:true});
  const status=await new Promise(resolve=>setup.on('exit',resolve));
  assert.equal(status,0,'silent install');
  assert(fs.existsSync(exe));
  assert(fs.existsSync(path.join(root,"resources/pdf/build/pdf.worker.mjs")));
+}
+async function launch(file,port){
+ await install(file);
  console.log("Installed. Starting WebView2");
- const app=spawn(exe,[],{env:{...process.env,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--remote-debugging-port="+port}});
+ const app=spawn(exe,[],{cwd:root,env:{...process.env,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--disable-gpu --remote-debugging-port="+port}});
  const endpoint='http://127.0.0.1:'+port;
  app.on("exit",code=>console.log("App exited",code));
  app.stderr.on("data",s=>console.log("Wenjian:",s.toString().slice(0,480)));
@@ -27,10 +30,14 @@ async function launch(file,port){
  console.log(ps(`$p=Get-Process -Id ${app.pid}
  $p | Select-Object ProcessName,MainWindowTitle,Responding,MainWindowHandle | ConvertTo-Json
  Write-Output ("WebViews "+@(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count)
+ Write-Output ("Local files: "+((Get-ChildItem -Path ($env:LOCALAPPDATA + '/WenjianRust') -Name -ErrorAction SilentlyContinue) -join ','))
+ Get-CimInstance Win32_Process -Filter ('ParentProcessId='+$p.Id) | Select-Object Name,ProcessId | ConvertTo-Json
  if($p.MainWindowHandle -ne 0){
   Add-Type -AssemblyName UIAutomationClient
   $win=[System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
-  $win.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { Write-Output $_.Current.Name }
+  Write-Output $win.Current.ClassName
+  Write-Output $win.Current.Name
+  $win.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition) | Select-Object -First 12 | ForEach-Object { Write-Output ($_.Current.ClassName+': '+$_.Current.Name) }
  }
  exit 0`));
  await until(()=>fetch(endpoint+'/json/version').then(r=>r.ok).catch(()=>false),'No WebView2 runtime or startup failed');
@@ -47,11 +54,21 @@ async function close({app,client,page}){
 }
 async function main(){
  assert.equal(process.env.GITHUB_ACTIONS,'true');
- const old=await launch(path.resolve('old.exe'),9225);
+ await install(path.resolve('old.exe'));
+ const store=path.join(process.env.LOCALAPPDATA,'WenjianRust','资料库');
+ const seed=spawn(exe,['--preview',store,path.join(root,'resources')]);
+ seed.stderr.on('data',s=>console.log(s.toString().slice(0,250)));
+ const url=await Promise.race([new Promise(resolve=>seed.stdout.once('data',v=>resolve(v.toString().trim()))),wait(15000).then(()=>{throw Error('No preview server')})]);
+ assert(url.startsWith('http://127.0.0.1:'));
+ const browser=await chromium.launch({channel:'msedge'});
+ const old={page:await browser.newPage()};
+ await old.page.goto(url);
  await old.page.waitForSelector("#modal[open]");
  await old.page.evaluate(()=>document.querySelector("#modal .letter button").click());
  assert(await old.page.evaluate(async()=> (await fetch('api/change',{method:'POST',headers:{"Content-Type":"application/json","X-Wenjian-Request":"1"},body:JSON.stringify({action:'new_card',content:'From v0.1 QA'})})).ok));
- await close(old);
+ await browser.close();
+ seed.kill();await until(()=>seed.exitCode!==null||seed.signalCode,'old fixture did not close');
+ console.log("0.1 Rust server created card");
  const now=await launch(path.resolve('candidate.exe'),9226);
  const page=now.page;
  assert(await page.evaluate(async()=>(await (await fetch("api/cards?")).text()).includes("From v0.1 QA")),'card migration');
