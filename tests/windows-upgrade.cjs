@@ -65,7 +65,7 @@ async function main(){
  await old.page.goto(url);
  await old.page.waitForSelector("#modal[open]");
  await old.page.evaluate(()=>document.querySelector("#modal .letter button").click());
- assert(await old.page.evaluate(async()=> (await fetch('api/change',{method:'POST',headers:{"Content-Type":"application/json","X-Wenjian-Request":"1"},body:JSON.stringify({action:'new_card',content:'From v0.1 QA'})})).ok));
+ assert(await old.page.evaluate(async()=> (await fetch('api/change',{method:'POST',headers:{"Content-Type":"application/json","X-Wenjian-Request":"1"},body:JSON.stringify({action:'new_card',content:{kind:'idea',quote:'From v0.1 QA',thought:'From v0.1 QA',source:'',tags:[]}})})).ok));
  await browser.close();
  seed.kill();await until(()=>seed.exitCode!==null||seed.signalCode,'old fixture did not close');
  console.log("0.1 Rust server created card");

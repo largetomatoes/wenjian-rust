@@ -46,7 +46,7 @@ jobs:
           echo "${{ matrix.old }}  old.${{ matrix.ext }}" | sha256sum -c -
           echo "${{ matrix.candidate }}  candidate.${{ matrix.ext }}" | sha256sum -c -
       - name: Ensure WebView2 runtime on disposable Windows runner
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !contains(github.event.head_commit.message, '[android-only]')
         shell: pwsh
         run: |
           $runtime = "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application\*\msedgewebview2.exe"
@@ -60,7 +60,7 @@ jobs:
           }
           Get-Item $runtime | Select-Object Name, VersionInfo
       - name: Windows installer, upgrade and WebView2
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !contains(github.event.head_commit.message, '[android-only]')
         shell: bash
         run: |
           npm install --no-save --ignore-scripts playwright-core@1.56.1

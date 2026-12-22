@@ -25,10 +25,18 @@ screen(){
     adb shell uiautomator dump /sdcard/qa.xml >/dev/null || true
     adb exec-out cat /sdcard/qa.xml > screen.xml || true
     if grep -q "$1" screen.xml; then return; fi
-    sleep 2
+    if [[ "$tick" == 2 || "$tick" == 8 ]]; then
+      echo "Checking screen: $1"
+      grep -oE '(text|content-desc)="[^"]{1,60}"' screen.xml | tail -10 || true
+    fi
+    if [[ "$1" == "进入问间" ]]; then
+      adb shell input swipe 550 1840 550 370 220
+    fi
+    sleep 1
   done
   adb logcat -d -b crash | tail -30
-  head -c 1700 screen.xml
+  grep -oE '(text|content-desc)="[^"]+"' screen.xml | cut -c1-105 | tail -22 || true
+  adb logcat -d -s chromium | tail -12
   return 1
 }
 start(){
@@ -38,6 +46,9 @@ start(){
 }
 adb install old.apk
 start
+screen '进入问间'
+adb shell input swipe 550 1800 550 400 240
+sleep 1
 screen '进入问间'
 python3 - <<'PY' | xargs adb shell input tap
 import xml.etree.ElementTree as E, re
