@@ -1,4 +1,5 @@
 // For a fresh, disposable Windows runner only. WebView2 is local to this job.
+const upgrade=require('./portable-upgrade.cjs');
 const {chromium}=require("playwright-core");
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 const {spawn,execFileSync}=require('node:child_process');
@@ -32,6 +33,7 @@ async function main(){
  await old.page.waitForSelector("#modal[open]");
  await old.page.evaluate(()=>document.querySelector("#modal .letter button").click());
  assert(await old.page.evaluate(async()=> (await fetch('api/change',{method:'POST',headers:{"Content-Type":"application/json","X-Wenjian-Request":"1"},body:JSON.stringify({action:'new_card',content:{kind:'idea',quote:'From v0.1 QA',thought:'From v0.1 QA',source:'',tags:[]}})})).ok));
+ const records=await upgrade.populate(old.page);
  await browser.close();
  seed.kill();await until(()=>seed.exitCode!==null||seed.signalCode,'old fixture did not close');
  console.log("0.1 Rust server created card");
@@ -44,6 +46,7 @@ async function main(){
  await page.goto(addr);
  assert(await page.evaluate(async()=>(await (await fetch("api/cards?")).text()).includes("From v0.1 QA")),'card migration');
  console.log("PASS custom directory install, overlay, card migration");
+ await upgrade.verify(page,records,store);
  const sample=type=>fs.readFileSync("tests/fixtures/reading."+type).toString("base64");
  const script=fs.readFileSync("tests/portable-reader.js","utf8");
  const result=await page.evaluate(new Function("return async ({pdfSample,epubSample})=>{"+script+"}")(),{pdfSample:sample("pdf"),epubSample:sample("epub")});

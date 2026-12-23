@@ -74,8 +74,29 @@ await wait(()=>letter.open&&letter.querySelector('[aria-label="过程笔记正�
 const process=letter.querySelector("textarea");
 process.value="原文旁的批注";
 process.dispatchEvent(new Event("input",{bubbles:true}));
+// Closing a draft must not let a different passage overwrite it.
+button("×",letter);
+await wait(()=>!letter.open,"draft close");
+const original=await get("api/process-draft");
+if(original.body!=="原文旁的批注")throw Error("missing process draft");
+async function changeDraft(action,draft,expected){
+  const profile=(await get("api/settings")).profile;
+  const result=await fetch("api/change",{method:"POST",headers:{"Content-Type":"application/json","X-Wenjian-Request":"1","X-Wenjian-Profile":profile},
+    body:JSON.stringify({action,draft})});
+  if(result.ok!==expected)throw Error("draft guard "+action+" "+result.status);
+  return result;
+}
+const wrong={...original,source:pdfBook,body:"另一本书里的想法"};
+await changeDraft("process_draft",wrong,false);
+await changeDraft("dismiss_draft",{...original,body:"旧版本"},false);
+if((await get("api/process-draft")).body!==original.body)throw Error("draft overwritten");
+button("退出阅读");
+await wait(()=>document.querySelectorAll(".book-open").length===2,"return with draft");
+button("继续过程笔记");
+await wait(()=>letter.open&&letter.querySelector('[aria-label="过程笔记正文"]')?.value===original.body,"resume draft");
 button("保存",letter);
 await wait(()=>!letter.open,"process save");
+if(await get("api/process-draft"))throw Error("committed draft still pending");
 const pin=document.querySelector("#process-toggle");
 pin.click();
 await wait(()=>document.querySelector(".margin-note")?.textContent==="原文旁的批注","annotation margin");
@@ -93,17 +114,32 @@ await wait(()=>document.querySelector('[aria-label="笔记板正文"]')!==editor
 const second=document.querySelector('[aria-label="笔记板正文"]');
 second.value="第二篇";
 second.dispatchEvent(new Event("input",{bubbles:true}));
+const choice=document.querySelector('[aria-label="本书笔记"]').value;
+button("退出阅读");
+await wait(()=>document.querySelectorAll(".book-open").length===2,"close editor with second note");
+[...document.querySelectorAll(".book-open")].find(node=>node.querySelector("small").textContent.includes("EPUB")).click();
+await wait(()=>document.querySelector(".epub-text [data-mark]"),"reopen with last note");
+document.querySelector("#write-board").click();
+await wait(()=>document.querySelector('[aria-label="笔记板正文"]')?.value==="第二篇","second note persisted");
 const choose=document.querySelector('[aria-label="本书笔记"]');
+if(!choice||choose.value!==choice)throw Error("last board was not selected");
 choose.value="";choose.dispatchEvent(new Event("change"));
 await wait(()=>document.querySelector('[aria-label="笔记板正文"]').value.includes("模拟器测试笔记") && document.querySelector(".citations summary")?.textContent.includes(mark),"reopen original");
 button("收起笔记板");
 await wait(()=>document.querySelector(".board").hidden,"board close");
 if(!document.querySelector(".epub-text").textContent.includes(mark)) throw Error("reflow anchor");
+if(window.resizeAcrossDevices)await window.resizeAcrossDevices();
 const size=document.querySelector('[aria-label="正文字号"]');
 size.value="22";size.dispatchEvent(new Event("change"));
 await sleep(200);
 button("退出阅读");
 await wait(()=>document.querySelectorAll(".book-open").length===2,"return to bookshelf");
+document.querySelector('[data-view="cards"]').click();
+await wait(()=>document.querySelector(".section-head h1")?.textContent==="卡片集","cards view");
+document.querySelector('[data-view="library"]').click();
+await wait(()=>document.querySelector(".epub-text [data-mark]"),"continue reading previous book and section");
+button("退出阅读");
+await wait(()=>document.querySelectorAll(".book-open").length===2,"explicit exit stays in library");
 const saved=await get("api/notes/"+epubBook+"/default");
 if(!saved.body.includes("模拟器测试笔记")||saved.body.includes("第二篇"))throw Error("board data");
 [...document.querySelectorAll(".book-open")].find(node=>node.querySelector("small").textContent.includes("PDF")).click();
@@ -124,6 +160,20 @@ await wait(()=>document.querySelector(".pdf-slot:last-child .pdf-page .textLayer
 if(view.querySelectorAll("canvas").length>4)throw Error("too many PDF canvas layers");
 mode.value="single";mode.dispatchEvent(new Event("change"));
 await wait(()=>!document.querySelector(".pdf-slot") && document.querySelector(".pdf-page .textLayer span"),"return to one page");
+// Edit a shared annotation from its secondary source. Both books must point
+// to the same revision. The first independent note should not be modified.
+const rootPath="api/marks/"+epubBook+"/"+original.anchor.page;
+const pdfAnchor={page:0,start:0,len:4,quote:"Page",rects:[{x:16,y:10,width:20,height:12}]};
+const joint={...original,body:"两本书的想法",extra:[{book:pdfBook,anchor:pdfAnchor}]};
+await changeDraft("process_commit",joint,true);
+const reference=(await get("api/marks/"+pdfBook+"/0")).find(x=>x.note===joint.body);
+if(!reference)throw Error("second source missing");
+const edit={source:pdfBook,anchor:reference.anchor,mark_id:reference.id,body:"补充共同批注",reason:"对照后修改"};
+await changeDraft("process_draft",edit,true);
+await changeDraft("process_commit",edit,true);
+const notes=await get(rootPath);
+if(!notes.some(x=>x.note===edit.body)||!notes.some(x=>x.note===original.body))throw Error("joint note root changed");
+if(!(await get("api/marks/"+pdfBook+"/0")).some(x=>x.note===edit.body))throw Error("joint note link");
 const app=await get("api/settings");
 if(app.profile){
   const cloud=async(profile)=>get("api/cloud",{method:"POST",headers:{"X-Wenjian-Request":"1","X-Wenjian-Profile":profile},body:JSON.stringify({operation:"status"})});

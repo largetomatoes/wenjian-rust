@@ -1,0 +1,100 @@
+"""Instrument the original and replacement APK through Android's visible controls.
+
+Only for the empty, disposable emulator created by android-upgrade.sh.
+The APK does not need debugging enabled or access to a private data directory.
+"""
+from pathlib import Path
+import os
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+PACKAGE = "com.wenjian.rust.mobile"
+BOOK = "WenjianMigration"
+DRAFT = "WenjianDraftFrom01"
+SERIAL = "emulator-5580"
+
+
+def adb(*args):
+    return subprocess.check_output(["adb", "-s", SERIAL, *args], timeout=20)
+
+
+def bounds(node):
+    coords = list(map(int, re.findall(r"-?\d+", node.get("bounds", ""))))
+    if len(coords) == 4:
+        x, y, right, bottom = coords
+        if right > x and bottom > y and min(x, y) >= 0:
+            return (x + right) // 2, (y + bottom) // 2
+    return None
+
+
+def locate(root, labels, picker=False):
+    for node in root.iter("node"):
+        package = node.get("package", "")
+        if (package not in ("com.google.android.documentsui", "com.android.documentsui")
+                if picker else package != PACKAGE):
+            continue
+        if node.get("enabled") == "false":
+            continue
+        values = [node.get("text", ""), node.get("content-desc", "")]
+        if any(label in value for value in values for label in labels) and bounds(node):
+            return bounds(node)
+
+
+def find(*labels, picker=False, optional=False, tries=8):
+    for _ in range(tries):
+        try:
+            adb("shell", "uiautomator", "dump", "/sdcard/wj-ui.xml")
+            doc = ET.fromstring(adb("exec-out", "cat", "/sdcard/wj-ui.xml"))
+            point = locate(doc, labels, picker)
+            if point:
+                return point
+        except (ET.ParseError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(.5)
+    if not optional:
+        raise RuntimeError(f"Missing {labels} in emulator UI")
+
+
+def tap(*labels, picker=False):
+    x, y = find(*labels, picker=picker)
+    adb("shell", "input", "tap", str(x), str(y))
+    time.sleep(.7)
+
+
+def seed():
+    filename = f"/sdcard/Download/{BOOK}.pdf"
+    adb("push", str(Path(__file__).parent / "fixtures" / "reading.pdf"), filename)
+    adb("shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d", "file://" + filename)
+    tap("书库")
+    tap("导入书籍")
+    if not find(BOOK, picker=True, optional=True, tries=3):
+        tap("Show roots", "Open navigation drawer", "显示根目录", picker=True)
+        tap("Downloads", "下载", picker=True)
+    tap(BOOK, picker=True)
+    tap("写笔记")
+    tap("笔记板正文", "在这里写下自己的思考")
+    adb("shell", "input", "text", DRAFT)
+    find(DRAFT)
+    time.sleep(2)  # Allow the 0.1 draft timer to commit before force-stop.
+    print("PASS Android 0.1 imported a sample PDF and typed a board draft", flush=True)
+
+
+def reopen():
+    tap("书库")
+    if not find("写笔记", optional=True, tries=2):
+        tap(BOOK, "PDF")
+    tap("写笔记")
+    find(DRAFT)
+    print("PASS Android 0.2 reopened the 0.1 PDF with its original board text", flush=True)
+
+
+if __name__ == "__main__":
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("ANDROID_SERIAL") != SERIAL:
+        sys.exit("Only the isolated Android upgrade CI job can run this test")
+    if adb("shell", "getprop", "ro.kernel.qemu").strip() != b"1":
+        sys.exit("Not an Android emulator")
+    {"seed":seed, "reopen":reopen}[sys.argv[1]]()

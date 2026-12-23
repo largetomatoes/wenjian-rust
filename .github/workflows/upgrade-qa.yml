@@ -20,15 +20,15 @@ jobs:
           - os: windows-latest
             suffix: Windows-x64-Setup.exe
             ext: exe
-            asset: 920947900
+            asset: 925622829
             old: e18a43437cac2d91fb3cb5e5ff0e85a2f2290aebe4dac590ba027f2d60ca4678
-            candidate: 6fc8245653f2331aa3c18829db3b3e7435bf29829f46fc08e954486deb97886e
+            candidate: 9d56f55bcfe8e2868a84fd7b802ea9db1da9738b1ed97c0b7f7d992e642b0fcd
           - os: ubuntu-latest
             suffix: Android-arm64.apk
             ext: apk
-            asset: 920947908
+            asset: 925622807
             old: d43c7c06523244d305a8414267ad1ca6211b325713d9e23b32e944c7506b8c93
-            candidate: 0fd2bf7d1489b8923c2517762cd0a93a4a316df3807322ffe291d87b892fb867
+            candidate: 11fda183aa53284827dac1786edafae7c196e53594f72aa1d1f71f2823082f38
     runs-on: ${{ matrix.os }}
     timeout-minutes: 14
     steps:

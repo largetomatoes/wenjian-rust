@@ -52,6 +52,7 @@ screen '进入问间'
 adb shell input keyevent KEYCODE_BACK
 sleep 3
 screen '卡片集'
+python3 tests/android-reader.py seed
 adb shell am force-stop "$pkg"
 adb install -r candidate.apk
 adb shell dumpsys package "$pkg" | grep -F 'versionCode=57 '
@@ -62,4 +63,5 @@ adb shell input keyevent HOME
 sleep 1
 start
 screen '卡片集'
+python3 tests/android-reader.py reopen
 echo 'PASS installed 0.1, upgraded to 0.2 with old settings and resumed'
