@@ -7,6 +7,7 @@
 ## 安装
 
 - Android 安装包适用于 Android 9 或更新系统上的 ARM64 设备，使用问间 Rust 移动试用版独立签名和应用标识。
+  若 Rust 0.1 导入时出现 Permission denied（os error 13），请保留原 PDF 或 EPUB，直接覆盖安装 0.2 后重新选择原文件。不要卸载旧版或清除应用数据。
 - iOS 模拟器 ZIP 适用于 Apple 芯片 Mac 上的 iPhone／iPad 模拟器。解压后将 `Wenjian.app` 安装到启动的模拟器。
 - iOS IPA 为未签名的真机构建。真机须由 Apple 开发者团队为应用签名并配置设备或通过 TestFlight 分发。[Apple 真机分发说明](https://developer.apple.com/documentation/xcode/distributing-apps-to-your-development-devices)
 

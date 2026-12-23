@@ -14,5 +14,5 @@
 
 - `python3 tests/verify-release.py 交付目录` 在 Mac 检查五份文件，并生成 SHA256 清单。需要 Android 构建工具、JDK 和 Xcode。生成后请单独保留已验收的清单，核对下载时不要重新生成。
 - `windows-upgrade.cjs` 在一次性 Windows CI 中使用 old.exe 与 candidate.exe，安装到独立目录，检查旧资料、升级、阅读和托盘。需要 WebView2 及 playwright-core。
-- `android-upgrade.sh` 在一次性 Linux CI 模拟器上使用 old.apk 与 candidate.apk。通过系统文件选择器导入样书，写一篇笔记后关闭进程，再覆盖安装。验证欢迎页状态、后台恢复和旧笔记。请勿在个人设备运行。
+- `android-upgrade.sh` 在一次性 Linux CI 模拟器上使用 old.apk 与 candidate.apk。先在旧版建立卡片并尝试导入 PDF。若 0.1 遭遇系统存储错误（os error 13），记录失败，升级后再导入同一文件。若旧版导入成功，则要求新版读出旧笔记。两种路径都检查卡片、欢迎页状态、后台恢复及强制关闭后再次打开的笔记。请勿在个人设备运行。
 - iPhone 和 iPad 需分别验证。模拟器检查不能代替签名真机、系统文件选取、实体键盘和真实云服务验收。

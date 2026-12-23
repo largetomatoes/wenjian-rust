@@ -429,8 +429,18 @@ impl Store {
                 (None, String::new())
             };
             let destination = self.book_path(&id, format)?;
-            if let Err(error) = fs::hard_link(&temporary, &destination) {
+            // Android can deny hard links even inside the application's private
+            // directory. Both files are on the same volume. Keep the no-replace
+            // guarantee, including when another import won the race.
+            #[cfg(target_os = "android")]
+            let installed = crate::portable_fs::publish_new(&temporary, &destination);
+            #[cfg(not(target_os = "android"))]
+            let installed = fs::hard_link(&temporary, &destination);
+            if let Err(error) = installed {
                 if error.kind() != io::ErrorKind::AlreadyExists {
+                    #[cfg(target_os = "android")]
+                    return Err(format!("无法写入应用书库，请检查设备存储空间。{error}").into());
+                    #[cfg(not(target_os = "android"))]
                     return Err(error.into());
                 }
                 let info = destination.symlink_metadata()?;
