@@ -62,6 +62,22 @@ def describe(root):
     print("Emulator controls", [row[:115] for row in rows[:25]], flush=True)
 
 
+def launcher(tree=None):
+    if tree is None:
+        tree=ET.parse("screen.xml").getroot()
+    nodes=list(tree.iter("node"))
+    if not any("Pixel Launcher isn" in n.get("text","") for n in nodes):
+        return False
+    for n in nodes:
+        if n.get("package")=="android" and n.get("text")=="Wait" and bounds(n):
+            x,y=bounds(n)
+            print("Waiting for the emulator launcher",flush=True)
+            adb("shell","input","tap",str(x),str(y))
+            time.sleep(4)
+            return True
+    raise RuntimeError("Pixel Launcher did not finish starting")
+
+
 def find(*labels, picker=False, optional=False, tries=8):
     for tick in range(tries):
         try:
@@ -70,6 +86,8 @@ def find(*labels, picker=False, optional=False, tries=8):
                 time.sleep(.6)
                 continue
             doc = ET.fromstring(adb("exec-out", "cat", "/sdcard/wj-ui.xml"))
+            if launcher(doc):
+                continue
             point = locate(doc, labels, picker)
             if point:
                 return point
@@ -166,4 +184,4 @@ if __name__ == "__main__":
         sys.exit("Only the isolated Android upgrade CI job can run this test")
     if adb("shell", "getprop", "ro.kernel.qemu").strip() != b"1":
         sys.exit("Not an Android emulator")
-    {"seed":seed, "upgraded":upgraded, "reopen":reopen}[sys.argv[1]]()
+    {"seed":seed, "upgraded":upgraded, "reopen":reopen, "launcher":launcher}[sys.argv[1]]()

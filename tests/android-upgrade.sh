@@ -19,11 +19,22 @@ timeout 90 adb wait-for-device
 for tick in {1..100}; do if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi; sleep 2; done
 adb shell getprop ro.product.cpu.abilist | grep arm64-v8a
 adb shell input keyevent 82
+# This emulator starts the system launcher and WebView together on cold boot.
+# Let setup finish before opening the app and avoid unnecessary transitions.
+adb shell settings put global window_animation_scale 0
+adb shell settings put global transition_animation_scale 0
+adb shell settings put global animator_duration_scale 0
+sleep 12
 pkg=com.wenjian.rust.mobile
 screen(){
   for tick in {1..12}; do
     adb shell uiautomator dump /sdcard/qa.xml >/dev/null || true
     adb exec-out cat /sdcard/qa.xml > screen.xml || true
+    if grep -q "Pixel Launcher isn" screen.xml; then
+      # Dismiss only this named emulator launcher dialog. A Wenjian ANR is a failure.
+      python3 tests/android-reader.py launcher
+      continue
+    fi
     if grep -q "$1" screen.xml; then return; fi
     if [[ "$tick" == 2 || "$tick" == 8 ]]; then
       echo "Checking screen: $1"
