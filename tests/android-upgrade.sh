@@ -52,7 +52,12 @@ screen '进入问间'
 adb shell input keyevent KEYCODE_BACK
 sleep 3
 screen '卡片集'
-python3 tests/android-reader.py seed
+python3 tests/android-reader.py seed || {
+  adb logcat -d -b crash | tail -22
+  adb logcat -d -s chromium | tail -15
+  adb shell dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -4 || true
+  exit 1
+}
 adb shell am force-stop "$pkg"
 adb install -r candidate.apk
 adb shell dumpsys package "$pkg" | grep -F 'versionCode=57 '

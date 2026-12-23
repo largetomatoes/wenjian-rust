@@ -43,14 +43,25 @@ def locate(root, labels, picker=False):
             return bounds(node)
 
 
+def describe(root):
+    rows = [f"{n.get('package')}: {n.get('text') or n.get('content-desc')} {n.get('bounds')}"
+            for n in root.iter("node") if n.get("text") or n.get("content-desc")]
+    print("Emulator controls", [row[:115] for row in rows[:25]], flush=True)
+
+
 def find(*labels, picker=False, optional=False, tries=8):
-    for _ in range(tries):
+    for tick in range(tries):
         try:
-            adb("shell", "uiautomator", "dump", "/sdcard/wj-ui.xml")
+            result = adb("shell", "uiautomator", "dump", "/sdcard/wj-ui.xml")
+            if b"dumped" not in result.lower():
+                time.sleep(.6)
+                continue
             doc = ET.fromstring(adb("exec-out", "cat", "/sdcard/wj-ui.xml"))
             point = locate(doc, labels, picker)
             if point:
                 return point
+            if tick in (1,tries-1):
+                describe(doc)
         except (ET.ParseError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
             pass
         time.sleep(.5)
@@ -60,6 +71,7 @@ def find(*labels, picker=False, optional=False, tries=8):
 
 def tap(*labels, picker=False):
     x, y = find(*labels, picker=picker)
+    print("Tapping",labels,x,y,flush=True)
     adb("shell", "input", "tap", str(x), str(y))
     time.sleep(.7)
 
@@ -75,6 +87,11 @@ def seed():
         tap("Show roots", "Open navigation drawer", "显示根目录", picker=True)
         tap("Downloads", "下载", picker=True)
     tap(BOOK, picker=True)
+    if not find("写笔记", optional=True, tries=2):
+        if find("OPEN","Open file","打开",picker=True,optional=True,tries=1):
+            tap("OPEN","Open file","打开",picker=True)
+        elif find(BOOK,picker=True,optional=True,tries=1):
+            tap(BOOK,picker=True)
     tap("写笔记")
     tap("笔记板正文", "在这里写下自己的思考")
     adb("shell", "input", "text", DRAFT)
