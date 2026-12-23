@@ -33,6 +33,7 @@ def bounds(node):
 
 
 def locate(root, labels, picker=False):
+    fields = []
     for node in root.iter("node"):
         package = node.get("package", "")
         if (package not in ("com.google.android.documentsui", "com.android.documentsui")
@@ -43,11 +44,21 @@ def locate(root, labels, picker=False):
         values = [node.get("text", ""), node.get("content-desc", "")]
         if any(label in value for value in values for label in labels) and bounds(node):
             return bounds(node)
+        if not picker and node.get("class") == "android.widget.EditText" and bounds(node):
+            x, y, right, bottom = map(int, re.findall(r"-?\d+",node.get("bounds")))
+            fields.append((bottom - y, y, bounds(node)))
+    # WebView on API 35 does not always expose HTML placeholder text.
+    # The quote is the first multiline field in the old card dialog.
+    # The board body is the tallest editor in the reading workspace.
+    if fields and "原话" in labels and locate(root, ("卡片类型",)):
+        return min(fields, key=lambda item:item[1])[2]
+    if fields and "笔记板正文" in labels and locate(root, ("收起笔记板","笔记板","保存")):
+        return max(fields, key=lambda item:item[0])[2]
 
 
 def describe(root):
     rows = [f"{n.get('package')}: {n.get('text') or n.get('content-desc')} {n.get('bounds')}"
-            for n in root.iter("node") if n.get("text") or n.get("content-desc")]
+            for n in root.iter("node") if n.get("text") or n.get("content-desc") or n.get("class")=="android.widget.EditText"]
     print("Emulator controls", [row[:115] for row in rows[:25]], flush=True)
 
 
@@ -84,9 +95,11 @@ def seed():
     tap("原话")
     adb("shell", "input", "text", CARD)
     find(CARD)
-    if b"mInputShown=true" in adb("shell", "dumpsys", "input_method"):
+    if not find("保存", optional=True, tries=1) and b"mInputShown=true" in adb("shell", "dumpsys", "input_method"):
         adb("shell", "input", "keyevent", "KEYCODE_BACK")
         time.sleep(.8)
+    if not find("保存", optional=True, tries=1):
+        adb("shell", "input", "swipe", "825","1470","825","650","300")
     tap("保存")
     find(CARD)
     print("PASS 0.1 sample card stored",flush=True)
