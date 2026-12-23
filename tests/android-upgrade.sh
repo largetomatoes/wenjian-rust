@@ -68,5 +68,9 @@ adb shell input keyevent HOME
 sleep 1
 start
 screen '卡片集'
+python3 tests/android-reader.py upgraded
+adb shell am force-stop "$pkg"
+start
+screen '卡片集'
 python3 tests/android-reader.py reopen
 echo 'PASS installed 0.1, upgraded to 0.2 with old settings and resumed'

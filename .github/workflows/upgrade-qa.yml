@@ -26,9 +26,9 @@ jobs:
           - os: ubuntu-latest
             suffix: Android-arm64.apk
             ext: apk
-            asset: 925622807
+            asset: 925661800
             old: d43c7c06523244d305a8414267ad1ca6211b325713d9e23b32e944c7506b8c93
-            candidate: 11fda183aa53284827dac1786edafae7c196e53594f72aa1d1f71f2823082f38
+            candidate: bccad8aca8281b09337305417e31f625b029489d73c43efa07da83d531260133
     runs-on: ${{ matrix.os }}
     timeout-minutes: 14
     steps:

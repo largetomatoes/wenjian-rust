@@ -13,7 +13,9 @@ import xml.etree.ElementTree as ET
 
 PACKAGE = "com.wenjian.rust.mobile"
 BOOK = "WenjianMigration"
-DRAFT = "WenjianDraftFrom01"
+DRAFT = "WenjianBoardDraft"
+CARD = "WenjianCard01"
+OLD_BOOK = Path(os.environ.get("RUNNER_TEMP", ".")) / "wj-book-ready"
 SERIAL = "emulator-5580"
 
 
@@ -77,6 +79,23 @@ def tap(*labels, picker=False):
 
 
 def seed():
+    tap("卡片集")
+    tap("+ 卡片")
+    tap("原话")
+    adb("shell", "input", "text", CARD)
+    find(CARD)
+    if b"mInputShown=true" in adb("shell", "dumpsys", "input_method"):
+        adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        time.sleep(.8)
+    tap("保存")
+    find(CARD)
+    print("PASS 0.1 sample card stored",flush=True)
+    if import_pdf(old=True):
+        write_board()
+        OLD_BOOK.touch()
+
+
+def import_pdf(old=False):
     filename = f"/sdcard/Download/{BOOK}.pdf"
     adb("push", str(Path(__file__).parent / "fixtures" / "reading.pdf"), filename)
     adb("shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
@@ -92,12 +111,31 @@ def seed():
             tap("OPEN","Open file","打开",picker=True)
         elif find(BOOK,picker=True,optional=True,tries=1):
             tap(BOOK,picker=True)
+    if old and find("Permission denied (os error 13)", optional=True, tries=1):
+        print("REPRODUCED v0.1 book storage permission error, retrying same PDF on v0.2", flush=True)
+        return False
+    find("写笔记")
+    return True
+
+
+def write_board():
     tap("写笔记")
     tap("笔记板正文", "在这里写下自己的思考")
     adb("shell", "input", "text", DRAFT)
     find(DRAFT)
-    time.sleep(2)  # Allow the 0.1 draft timer to commit before force-stop.
-    print("PASS Android 0.1 imported a sample PDF and typed a board draft", flush=True)
+    time.sleep(3)  # Allow the draft timer to commit before force-stop.
+    print("PASS Android imported the PDF and entered a draft", flush=True)
+
+
+def upgraded():
+    tap("卡片集")
+    find(CARD)
+    print("PASS 0.2 preserved the 0.1 card",flush=True)
+    if OLD_BOOK.exists():
+        reopen()
+    else:
+        import_pdf()
+        write_board()
 
 
 def reopen():
@@ -106,7 +144,7 @@ def reopen():
         tap(BOOK, "PDF")
     tap("写笔记")
     find(DRAFT)
-    print("PASS Android 0.2 reopened the 0.1 PDF with its original board text", flush=True)
+    print("PASS Android 0.2 reopened the PDF with its original board text", flush=True)
 
 
 if __name__ == "__main__":
@@ -114,4 +152,4 @@ if __name__ == "__main__":
         sys.exit("Only the isolated Android upgrade CI job can run this test")
     if adb("shell", "getprop", "ro.kernel.qemu").strip() != b"1":
         sys.exit("Not an Android emulator")
-    {"seed":seed, "reopen":reopen}[sys.argv[1]]()
+    {"seed":seed, "upgraded":upgraded, "reopen":reopen}[sys.argv[1]]()
