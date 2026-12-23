@@ -141,9 +141,10 @@ def write_board():
 
 
 def upgraded():
-    tap("卡片集")
-    find(CARD)
-    print("PASS 0.2 preserved the 0.1 card",flush=True)
+    if os.environ.get("WJ_SEED_FAILED") != "yes":
+        tap("卡片集")
+        find(CARD)
+        print("PASS 0.2 preserved the 0.1 card",flush=True)
     if OLD_BOOK.exists():
         reopen()
     else:

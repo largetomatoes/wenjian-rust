@@ -56,7 +56,9 @@ python3 tests/android-reader.py seed || {
   adb logcat -d -b crash | tail -22
   adb logcat -d -s chromium | tail -15
   adb shell dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -4 || true
-  exit 1
+  # Gather new-version diagnostics even if the old UI is incompatible.
+  # A broken seed still fails the job after both attempts.
+  export WJ_SEED_FAILED=yes
 }
 adb shell am force-stop "$pkg"
 adb install -r candidate.apk
@@ -73,4 +75,5 @@ adb shell am force-stop "$pkg"
 start
 screen '卡片集'
 python3 tests/android-reader.py reopen
+if [[ "${WJ_SEED_FAILED:-no}" == yes ]]; then echo "Old version seed failed";exit 1;fi
 echo 'PASS installed 0.1, upgraded to 0.2 with old settings and resumed'
